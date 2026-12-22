@@ -1,6 +1,13 @@
-# klippy/extras/mmu/unit/nfc/reader_factory.py
+# Happy Hare MMU Software
+# Reader driver factory
 #
-# Reader driver factory for mmu_nfc_reader.
+# Copyright (C) 2022-2026  moggieuk#6538 (discord)
+#                          moggieuk@hotmail.com
+#
+# Original NFC gate reader extension
+# Copyright (C) 2026  WoodWorker
+#
+# Goal: Build the right chip driver for an [mmu_nfc_reader] section from config
 #
 # Originally part of a larger NFC gate-management extension; extracted here
 # as a standalone hardware layer for use with Happy Hare.  Reader drivers own
@@ -8,12 +15,20 @@
 # init(), is_alive(), read_tag(), read_target(), plus optional rich-read
 # helpers (ntag_read_user_memory, mifare_authenticate, etc.). They know
 # nothing about lanes, Spoolman, or Happy Hare.
+#
+# (\_/)
+# ( *,*)
+# (")_(") Happy Hare Ready
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
+#
 
 from .... import bus as bus_module
 
 from .log import logger
 from .pn532_driver import PN532Driver, PN532SPIDriver
 from .pn532_uart_driver import PN532UARTDriver, DEFAULT_BAUD
+from .pn532_mcu_uart import MCUUARTTransport
 from .pn5180_driver import PN5180Driver
 from .pn7160_driver import PN7160Driver
 from .rc522_driver import RC522Driver
@@ -326,14 +341,29 @@ def create_reader(config, defaults, reader_type, debug,
         interface = default_interface(reader_type)
 
     if interface == 'uart':
-        # Host serial port, NOT an MCU-mediated bus - branch out before any of the
-        # I2C/SPI plumbing below, none of which applies.
-        port = _validate_serial_port(config, config.get('serial', None))
+        serial = config.get('serial', None)
+        mcu = config.get('uart_mcu', None)
+        if serial is not None and mcu is not None:
+            raise config.error('[%s]: serial and uart_mcu are mutually exclusive'
+                               % config.get_name())
         baud = config.getint('baud', DEFAULT_BAUD, minval=9600, maxval=1288000)
+        transport = None
+        if mcu is not None:
+            if baud != DEFAULT_BAUD:
+                raise config.error('[%s]: MCU UART bridge requires baud: 115200'
+                                   % config.get_name())
+            transport = MCUUARTTransport(config)
+            port = transport.port_name
+        else:
+            if config.get('uart_channel', None) is not None:
+                raise config.error('[%s]: uart_channel requires uart_mcu'
+                                   % config.get_name())
+            port = _validate_serial_port(config, serial)
         return PN532UARTDriver(
             port, name, baud=baud,
             transceive_delay=transceive_delay, crc_delay=crc_delay, debug=debug,
-            low_level_debug=low_level_debug, sleep_fn=sleep_fn)
+            low_level_debug=low_level_debug, sleep_fn=sleep_fn,
+            uart_transport=transport)
 
     if reader_type == 'pn532' and interface == 'spi':
         # The driver is complete but has never run against hardware. Two details

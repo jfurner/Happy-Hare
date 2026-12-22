@@ -37,6 +37,12 @@ class MmuDrive():
         self._sync_mode = DRIVE_UNSYNCED
         self._driving_stepper = self.mmu_gear_stepper
 
+        # Where the extruder stood when it last started moving filament the gear does not see
+        self._extruder_anchor = None
+
+        # The live position stays here while no MMU command is running
+        self._held_position = None
+
         # Resolved at connect. None until then, and None for a stepper with no TMC
         self._tmc = None
         self._default_current = None
@@ -90,10 +96,14 @@ class MmuDrive():
         if mode not in DRIVE_MODE_NAMES:
             raise self.printer.command_error(f"Invalid MMU drive sync mode: {mode}")
 
-        self.mmu.log_stepper(f"sync_mode({DRIVE_MODE_NAMES[mode]}) for {self.name}")
+        # Handoffs that rebase the extruder flush it first, so include pending
+        # extrusion in the snapshot before they do.
+        if prev_mode == DRIVE_GEAR_SYNCED_TO_EXTRUDER or (
+                prev_mode == DRIVE_UNSYNCED and mode in (DRIVE_EXTRUDER_ONLY, DRIVE_EXTRUDER_SYNCED_TO_GEAR)):
+            self.mmu_extruder_stepper.flush_step_generation()
 
-        # Before resetting the driving stepper, capture it's position
-        current_pos = self._driving_stepper.get_mode_position()
+        # Before resetting the driving stepper, capture the filament position
+        current_pos = self.get_filament_position()
 
         # ------------------------------------------------------------------
         # DRIVE_UNSYNCED
@@ -103,6 +113,7 @@ class MmuDrive():
             self.mmu_gear_stepper.do_set_position(current_pos)
             self.mmu_extruder_stepper.switch_to_extruder_mode()
             self._driving_stepper = self.mmu_gear_stepper
+            self._extruder_anchor = self.mmu_extruder_stepper.stepper.get_commanded_position()
 
         # ------------------------------------------------------------------
         # DRIVE_EXTRUDER_SYNCED_TO_GEAR (gear leading, extruder following)
@@ -158,10 +169,57 @@ class MmuDrive():
 
     def set_filament_position(self, pos):
         self._driving_stepper.do_set_position(pos)
+        self.reset_extruder_anchor()
+        self._held_position = pos
 
 
     def get_filament_position(self):
-        return self._driving_stepper.get_mode_position()
+        extruder = self.mmu_extruder_stepper.stepper.get_commanded_position()
+        return self._driving_stepper.get_mode_position() + self._unsynced_extruder(extruder)
+
+
+    def get_filament_position_at(self, eventtime):
+        """
+        The filament position reached partway through a move
+        """
+        pos = self._driving_stepper.get_live_mode_position(eventtime)
+        if self._sync_mode == DRIVE_UNSYNCED:
+            extruder = self.mmu_extruder_stepper.get_live_stepper_position(eventtime)
+            if extruder is None:
+                extruder = self.mmu_extruder_stepper.stepper.get_commanded_position()
+            pos += self._unsynced_extruder(extruder)
+        return pos
+
+
+    def hold_position(self):
+        """
+        Fix the live position where the filament now is, until the next MMU command moves it
+        """
+        self._held_position = self.get_filament_position()
+
+
+    def held_position(self):
+        if self._held_position is None:
+            self.hold_position()
+        return self._held_position
+
+
+    def reset_extruder_anchor(self):
+        """
+        Forget extruder movement made while unsynced: the filament position has been set
+        """
+        self._extruder_anchor = self.mmu_extruder_stepper.stepper.get_commanded_position()
+
+
+    def _unsynced_extruder(self, extruder_pos):
+        """
+        Filament the extruder has moved by itself (G1 E in a macro, say) since it was unsynced
+        """
+        if self._sync_mode != DRIVE_UNSYNCED:
+            return 0.
+        if self._extruder_anchor is None:
+            self._extruder_anchor = self.mmu_extruder_stepper.stepper.get_commanded_position()
+        return extruder_pos - self._extruder_anchor
 
 
     def get_live_filament_position(self):
@@ -214,9 +272,12 @@ class MmuDrive():
     def set_gear_direction(self, direction):
         """
         Changes direction of rail. Useful for some MMU designs like
-        3DChameleon or for saved direction calibration
+        3DChameleon or for saved direction calibration. Direction is
+        relative to the configured dir_pin, so 1 reverses whatever '!' set
         """
-        self.mmu_gear_stepper.stepper.set_dir_inverted(direction)
+        stepper = self.mmu_gear_stepper.stepper
+        _, orig_inverted = stepper.get_dir_inverted()
+        stepper.set_dir_inverted(bool(orig_inverted) ^ bool(direction))
 
 
     def move(self, dist, speed, accel, homing_move=0, endstop_name="default"):
@@ -228,12 +289,20 @@ class MmuDrive():
         target_pos = start_pos + dist
 
         if homing_move != 0:
-            home_result = self._driving_stepper.do_homing_move(
-                target_pos, speed, accel,
-                probe_pos=True,
-                triggered=(homing_move > 0),
-                check_trigger=True,
-                endstop_name=endstop_name)
+            previous_homing = self.mmu.homing
+            endstop = self.get_endstop(endstop_name)
+            names = list(endstop.endstop_names.values()) if hasattr(endstop, 'endstop_names') else [endstop_name]
+            self.mmu.homing = dict(endstops=[self.mmu.sensor_manager.get_qualified_endstop_name(
+                name, self.mmu_unit) for name in names], triggered=homing_move > 0)
+            try:
+                home_result = self._driving_stepper.do_homing_move(
+                    target_pos, speed, accel,
+                    probe_pos=True,
+                    triggered=(homing_move > 0),
+                    check_trigger=True,
+                    endstop_name=endstop_name)
+            finally:
+                self.mmu.homing = previous_homing
 
             halt_pos = self._driving_stepper.get_mode_position()
             actual = halt_pos - start_pos

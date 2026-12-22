@@ -18,12 +18,13 @@
 # CANCEL_PRINT (extras/mmu/mmu_controller.py:245-252).
 #
 # Unknown commands are recorded and ignored by default (HH legitimately issues
-# M104/M117/M220/... owned by Klipper modules we do not fake), with
+# M117/... owned by Klipper modules we do not fake), with
 # strict=True to turn them into errors for targeted tests. `unhandled` is asserted on
 # in one test so the set stays visible and changes get reviewed.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
+import greenlet
 import re, shlex, logging
 
 
@@ -35,8 +36,14 @@ class CommandError(Exception):
     pass
 
 
-# KEY=VALUE, allowing quoted values and bare flags
-_PARAM_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)\s*=\s*("[^"]*"|\'[^\']*\'|[^\s]*)')
+# KEY=VALUE, allowing quoted values and bare flags. The '=' is attached to the key, as in
+# Klipper's shlex split, so 'PURGE_VOLUMES= NEXT=1' is an empty value, not 'NEXT=1'
+_PARAM_RE = re.compile(r'([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|\'[^\']*\'|[^\s]*)')
+# An unquoted ';' or '#' starts a comment (Klipper's shlex commenters)
+_COMMENT_RE = re.compile(r'''^((?:"[^"]*"|'[^']*'|[^;#"'])*)''')
+# Traditional gcode (G1 X10 Y20): a letter+number command word with letter+value params
+_TRAD_CMD_RE = re.compile(r'^[GM]\d+(\.\d+)?$')
+_TRAD_PARAM_RE = re.compile(r'([A-Za-z])\s*([-+]?[0-9.]+)')
 
 
 class GCodeCommand:
@@ -138,6 +145,7 @@ class GCodeDispatch:
         # _sys_pause returns immediately, so __enter__ spins forever. Real klipper never
         # sees this because its reactor never stops; our pump has an edge.
         self.mutex = printer.get_reactor().mutex()
+        self.script_owner = None
         # Klipper keeps TWO handler dicts: ready_gcode_handlers is everything, and
         # base_gcode_handlers only the when_not_ready subset that works before klippy:ready.
         # MMU_HELP enumerates ready_gcode_handlers to find the non-Happy-Hare commands
@@ -178,6 +186,9 @@ class GCodeDispatch:
         return None
 
     def register_mux_command(self, cmd, key, value, func, desc=None):
+        if cmd not in self.mux_commands:
+            # As Klipper: one registered handler dispatches on the key, so the command can be wrapped
+            self.register_command(cmd, lambda gcmd: self._cmd_mux(cmd, gcmd))
         prev = self.mux_commands.setdefault(cmd, (key, {}))
         prev_key, prev_values = prev
         if prev_key != key:
@@ -237,10 +248,16 @@ class GCodeDispatch:
         command = parts[0].upper()
         rest = parts[1] if len(parts) > 1 else ''
         params = {}
-        for m in _PARAM_RE.finditer(rest):
+        if _TRAD_CMD_RE.match(command):
+            for m in _TRAD_PARAM_RE.finditer(rest.split(';', 1)[0]):
+                params[m.group(1).upper()] = m.group(2)
+            return command, params, line
+        for m in _PARAM_RE.finditer(_COMMENT_RE.match(rest).group(1)):
             key, val = m.group(1).upper(), m.group(2)
             if len(val) >= 2 and val[0] in '"\'' and val[-1] == val[0]:
                 val = val[1:-1]
+            else:
+                val = val.replace('\\"', '"')     # Klipper's shlex keeps an escaped quote
             params[key] = val
         return command, params, line
 
@@ -250,8 +267,38 @@ class GCodeDispatch:
     def run_script_from_command(self, script):
         self._run(script)
 
+    # How often a queued script looks again for the running one to have finished
+    QUEUE_POLL = 0.05
+
     def run_script(self, script):
-        self._run(script)
+        """
+        Run a script, behind whichever one is already running where that can be waited for.
+
+        Klipper serializes scripts on its mutex, so one started by an event (a sensor's insert
+        or runout) waits for the command in progress. Here that is done only for a script
+        started inside a reactor callback, and only where somebody keeps the clock running for
+        callbacks (harness_pace_callbacks, the simulator): the waiter pauses, and whoever runs
+        the clock sees it counted in harness_pace_parked.
+        """
+        printer = self.printer
+        reactor = printer.get_reactor()
+        me = greenlet.getcurrent()
+        if (self.script_owner not in (None, me) and reactor.in_dispatch()
+                and getattr(printer, 'harness_pace_callbacks', False)):
+            printer.harness_pace_parked = getattr(printer, 'harness_pace_parked', 0) + 1
+            try:
+                while self.script_owner is not None:
+                    reactor.pause(reactor.monotonic() + self.QUEUE_POLL)
+            finally:
+                printer.harness_pace_parked -= 1
+        owner = self.script_owner is None
+        if owner:
+            self.script_owner = me
+        try:
+            self._run(script)
+        finally:
+            if owner:
+                self.script_owner = None
 
     def _run(self, script):
         for line in script.split('\n'):
@@ -263,17 +310,19 @@ class GCodeDispatch:
             if handler is not None:
                 handler(GCodeCommand(self, command, raw, params))
                 continue
-            mux = self.mux_commands.get(command)
-            if mux is not None:
-                key, values = mux
-                keyval = params.get(key)
-                func = values.get(keyval, values.get(None))
-                if func is not None:
-                    func(GCodeCommand(self, command, raw, params))
-                    continue
-            self.unhandled.append(raw)
-            if self.strict:
-                raise self.error("Unknown command %r (strict mode)" % (raw,))
+            self._unhandled(raw)
+
+    def _unhandled(self, raw):
+        self.unhandled.append(raw)
+        if self.strict:
+            raise self.error("Unknown command %r (strict mode)" % (raw,))
+
+    def _cmd_mux(self, command, gcmd):
+        key, values = self.mux_commands[command]
+        func = values.get(gcmd.get(key, None), values.get(None))
+        if func is None:
+            return self._unhandled(gcmd.get_commandline())
+        func(gcmd)
 
     def create_gcode_command(self, command, commandline, params):
         return GCodeCommand(self, command, commandline, params)

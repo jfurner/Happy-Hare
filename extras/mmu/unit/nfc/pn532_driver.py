@@ -1,20 +1,22 @@
-# klippy/extras/mmu/unit/nfc/pn532_driver.py
+# Happy Hare MMU Software
+# PN532 NFC reader driver — I2C and SPI variants
 #
-# EMU NFC Gate Reader — PN532 I2C driver
-# Version 1.0.0  |  2026-04-14
 # Copyright (C) 2026  WoodWorker
-# SPDX-License-Identifier: GPL-3.0-or-later
 #
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
+# Goal: Own only the PN532 hardware protocol, handing tag identity (UID, ATQA, SAK)
+#       up to the reader pipeline
 #
-# ─────────────────────────────────────────────────────────────────────────────
-# PN532 NFC reader driver — I2C and SPI variants.
+# Based on the EMU NFC Gate Reader PN532 I2C driver, v1.0.0 (2026-04-14).
 #
 # init(), is_alive(), and read_tag() are the public reader interface used by
 # NFCGate.
+#
+# (\_/)
+# ( *,*)
+# (")_(") Happy Hare Ready
+#
+# This file may be distributed under the terms of the GNU GPLv3 license, or
+# (at your option) any later version.
 #
 # Integration model
 # ─────────────────
@@ -101,9 +103,12 @@
 # the presence probe below is a state machine rather than a short-timeout
 # _transceive() — see "Non-blocking presence probe" in _PN532Base.
 
+from contextlib import contextmanager
 import time
 import traceback
 
+from .i2c_transport import (NO_STATUS_WARNING, I2CStatusError, status_supported,
+                            transfer_checked)
 from .log import logger
 from .rx_gain import RX_GAIN_CODES
 
@@ -116,6 +121,7 @@ _TFI_PN532_TO_HOST = 0xD5
 
 # PN532 command codes, mirrored from HH_code/pn532.py.
 PN532_COMMAND_GETFIRMWAREVERSION = 0x02
+PN532_COMMAND_READREGISTER = 0x06
 PN532_COMMAND_WRITEREGISTER = 0x08
 PN532_COMMAND_SAMCONFIGURATION = 0x14
 PN532_COMMAND_RFCONFIGURATION = 0x32
@@ -133,6 +139,7 @@ PN532_ACK = [0x00, 0x00, 0xFF, 0x00, 0xFF, 0x00]
 
 # Internal aliases retained for the existing driver implementation.
 _CMD_GETFIRMWAREVERSION = PN532_COMMAND_GETFIRMWAREVERSION
+_CMD_READREGISTER = PN532_COMMAND_READREGISTER
 _CMD_WRITEREGISTER = PN532_COMMAND_WRITEREGISTER
 _CMD_SAMCONFIGURATION = PN532_COMMAND_SAMCONFIGURATION
 _CMD_RFCONFIGURATION = PN532_COMMAND_RFCONFIGURATION
@@ -142,6 +149,10 @@ _CMD_INRELEASE = PN532_COMMAND_INRELEASE
 
 # InListPassiveTarget baud-rate/type codes
 _BRTY_ISO14443A_106KBPS  = 0x00   # Standard NFC Type A — covers NTAG and Mifare
+
+# UM0701-02, RFConfiguration item 0x0A, Table 19: Type A 106 kbps analog defaults.
+_TYPE_A_106_ANALOG = (0x59, 0xF4, 0x3F, 0x11, 0x4D, 0x85,
+                      0x61, 0x6F, 0x26, 0x62, 0x87)
 
 # Byte offsets inside a parsed I2C read buffer
 # [STATUS, 0x00, 0x00, 0xFF, LEN, LCS, TFI, CMD, payload...]
@@ -229,6 +240,7 @@ class _PN532Base:
         # A fake clock whose sleep() advances the now() it reports makes those tests
         # free and their poll counts assertable.
         self._now            = time_fn if time_fn is not None else time.time
+        self._exchange_active = False
         self._clear_current_card()
         self._probe_reset_state()   # Non-blocking presence probe (homing) state
 
@@ -270,6 +282,10 @@ class _PN532Base:
 
     def probe_start(self):
         """Start one InListPassiveTarget scan. Returns True if the send went out."""
+        if self._exchange_active or self._probe_stage is not None:
+            return False
+        # Claim the probe before sending: transport writes may yield too.
+        self._probe_stage = 'ack'
         try:
             self._send([_CMD_INLISTPASSIVETARGET, 0x01, _BRTY_ISO14443A_106KBPS])
         except Exception as e:
@@ -333,6 +349,11 @@ class _PN532Base:
             return False
 
     def _probe_abort(self):
+        # Draining yields too; keep other commands out until cleanup finishes.
+        with self._command_exchange():
+            self._abort_and_drain()
+
+    def _abort_and_drain(self):
         """Cancel a command still in flight and discard any late response.
 
         Writing an ACK frame back to the PN532 aborts the running command - the
@@ -378,20 +399,54 @@ class _PN532Base:
             return False
         return True
 
+    def get_rx_gain(self):
+        """Read live CIU_RFCfg without initializing, scanning or changing RF setup."""
+        if self._probe_stage is not None:
+            raise RuntimeError('PN532 presence probe is active; wait until scanning stops')
+        payload = self._transceive(
+            [_CMD_READREGISTER, 0x63, 0x16], _CMD_READREGISTER + 1,
+            read_len=12, timeout=0.200)
+        if payload is None or len(payload) != 1:
+            raise RuntimeError('ReadRegister(CIU_RFCfg): expected one response byte')
+        value = payload[0]
+        code = (value >> 4) & 0x07
+        db = next((db for db, encoded in RX_GAIN_CODES['pn532'].items()
+                   if encoded == code), None)
+        return value, db
+
     def set_rx_gain(self, db):
-        """Set CIU_RFCfg.RxGain for every PN532 transport."""
+        """Set and verify gain in the Type A profile and live CIU_RFCfg."""
         code = RX_GAIN_CODES['pn532'].get(db)
         if code is None:
             return False
-        # CIU_RFCfg (0x6316): bits 6:4 are RxGain. Preserve the documented
-        # power-on RFLevel value (bits 3:0 = 8); bit 7 is reserved zero.
+        # InListPassiveTarget reloads this profile, overwriting a register-only
+        # gain change. Keep the other analog fields at their Type A defaults.
+        analog = list(_TYPE_A_106_ANALOG)
+        analog[0] = (analog[0] & ~0x70) | (code << 4)
         payload = self._transceive(
-            [_CMD_WRITEREGISTER, 0x63, 0x16, (code << 4) | 0x08],
+            [_CMD_RFCONFIGURATION, 0x0A] + analog,
+            _CMD_RFCONFIGURATION + 1, read_len=12, timeout=0.200)
+        if payload is None:
+            return False
+        # Also update the current register so an immediate query agrees with
+        # the next activation, without having to start a scan during init.
+        payload = self._transceive(
+            [_CMD_WRITEREGISTER, 0x63, 0x16, analog[0]],
             _CMD_WRITEREGISTER + 1, read_len=12, timeout=0.200)
         if payload is None:
             return False
-        logger.info("[%s %s] rx_gain set to %d dB",
-                    self._name, self._transport_name, db)
+        try:
+            register, actual = self.get_rx_gain()
+        except RuntimeError as e:
+            logger.warning("[%s %s] rx_gain verification failed: %s",
+                           self._name, self._transport_name, e)
+            return False
+        if actual != db:
+            logger.warning("[%s %s] rx_gain verification failed: requested=%d dB, CIU_RFCfg=0x%02X",
+                           self._name, self._transport_name, db, register)
+            return False
+        logger.info("[%s %s] rx_gain set to %d dB (CIU_RFCfg=0x%02X; Type A profile updated)",
+                    self._name, self._transport_name, db, register)
         return True
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -441,17 +496,35 @@ class _PN532Base:
         dcs    = (-sum(data)) & 0xFF
         return [0x00, 0x00, 0xFF, length, lcs] + data + [dcs, 0x00]
 
+    @contextmanager
+    def _command_exchange(self):
+        # Reactor callbacks can re-enter the driver at any transport yield.
+        # Reject instead of waiting: the suspended caller must be able to resume.
+        if self._exchange_active:
+            raise RuntimeError('PN532 transaction is active; retry when the reader is idle')
+        self._exchange_active = True
+        try:
+            yield
+        finally:
+            self._exchange_active = False
+
     def _transceive(self, cmd_and_params, expected_cmd_resp,
                     read_len=_MAX_RESPONSE_BYTES, timeout=1.0):
         """Send a command frame and return the parsed response payload."""
-        self._send(cmd_and_params)
-        if not self._read_ack(timeout=min(max(timeout, 0.050), 1.000)):
-            if self._debug >= 3:
-                logger.info("[%s %s] _transceive: no valid ACK for "
-                            "cmd=0x%02X", self._name, self._transport_name,
-                            cmd_and_params[0])
-            return None
-        return self._recv(expected_cmd_resp, read_len=read_len, timeout=timeout)
+        with self._command_exchange():
+            try:
+                self._send(cmd_and_params)
+            except I2CStatusError as e:
+                logger.info("[%s %s] _transceive: cmd=0x%02X write failed: %s",
+                            self._name, self._transport_name, cmd_and_params[0], e)
+                return None
+            if not self._read_ack(timeout=min(max(timeout, 0.050), 1.000)):
+                if self._debug >= 3:
+                    logger.info("[%s %s] _transceive: no valid ACK for "
+                                "cmd=0x%02X", self._name, self._transport_name,
+                                cmd_and_params[0])
+                return None
+            return self._recv(expected_cmd_resp, read_len=read_len, timeout=timeout)
 
     # ─────────────────────────────────────────────────────────────────────────
     # Low-level debug helpers (transport-agnostic portion)
@@ -625,9 +698,19 @@ class _PN532Base:
                                    timeout=timeout)
         target_info = _parse_inlist_payload(payload)
         if target_info is None:
+            # No tag within the timeout. With MxRtyPassiveActivation at its 0xFF
+            # default the InListPassiveTarget is still running on the chip; abandoning
+            # it leaves the next command (often InRelease) to hit a busy chip, which
+            # was seen to wedge the I2C bus (BUS_TIMEOUT on the write). Abort it the
+            # same way the non-blocking probe does.
+            try:
+                self._probe_abort()
+            except Exception as e:
+                logger.info("[%s %s] read_target: abort after miss failed: %s",
+                            self._name, self._transport_name, e)
             self._clear_current_card()
             if self._debug >= 4:
-                logger.info("[%s %s] read_target: no tag",
+                logger.info("[%s %s] read_target: no tag (in-flight scan aborted)",
                             self._name, self._transport_name)
             return None
 
@@ -756,6 +839,9 @@ class _PN532Base:
                 i += 1
                 continue
             if t == 0xFE:  # Terminator TLV
+                return None
+            # Not a valid TLV type, so not NDEF (e.g. TigerTag): don't cut the read short
+            if t not in (0x01, 0x02, 0x03, 0xFD):
                 return None
             if i + 1 >= data_len:
                 return None
@@ -933,7 +1019,7 @@ class _PN532Base:
             self._release_current_target(reason="mifare_read_complete")
 
     # ─────────────────────────────────────────────────────────────────────────
-    # Initialisation and lifecycle
+    # Initialization and lifecycle
     # ─────────────────────────────────────────────────────────────────────────
 
     def _wake_pn532(self, attempts=3):
@@ -1139,6 +1225,14 @@ class PN532Driver(_PN532Base):
         super().__init__(name, transceive_delay, crc_delay, debug, low_level_debug,
                          sleep_fn=sleep_fn, time_fn=time_fn)
 
+    def init(self):
+        # Checked here, not in __init__: i2c_transfer_cmd is bound in build_config()
+        self.startup_warnings = []
+        if not status_supported(self._i2c):
+            logger.warning("[%s pn532/i2c] WARNING: %s", self._name, NO_STATUS_WARNING)
+            self.startup_warnings.append(NO_STATUS_WARNING)
+        super().init()
+
     # ─────────────────────────────────────────────────────────────────────────
     # Frame parsing — I2C frames include a leading STATUS byte
     # ─────────────────────────────────────────────────────────────────────────
@@ -1179,6 +1273,22 @@ class PN532Driver(_PN532Base):
     # I2C transport
     # ─────────────────────────────────────────────────────────────────────────
 
+    # Status-checked when the MCU firmware has i2c_transfer, so a NACK raises
+    # I2CStatusError instead of shutting the MCU down. The fallback must not pass
+    # retry=: bus.MCU_I2C on Klipper <= v0.13.0 does not accept it.
+
+    def _i2c_read(self, length, label=None):
+        if status_supported(self._i2c):
+            return bytearray(transfer_checked(
+                self._i2c, [], length, label=label)[1])
+        return bytearray(self._i2c.i2c_read([], length)['response'])
+
+    def _i2c_write(self, data, label=None):
+        if status_supported(self._i2c):
+            transfer_checked(self._i2c, data, 0, label=label)
+            return
+        self._i2c.i2c_write(data)
+
     def _send(self, cmd_and_params):
         """Write a command frame to the PN532."""
         frame = self._build_frame(cmd_and_params)
@@ -1186,7 +1296,7 @@ class PN532Driver(_PN532Base):
             logger.info("[%s pn532/i2c] _send: TX  cmd=0x%02X  frame=%s",
                         self._name, cmd_and_params[0],
                         ' '.join('%02X' % b for b in frame))
-        self._i2c.i2c_write(frame)
+        self._i2c_write(frame, label='cmd')
 
     # -- Non-blocking probe primitives (see _PN532Base) ----------------------
     #
@@ -1196,24 +1306,24 @@ class PN532Driver(_PN532Base):
 
     def _probe_status_ready(self):
         """True if the PN532 has a frame waiting (one 1-byte status read)."""
-        raw = bytearray(self._i2c.i2c_read([], 1)['response'])
+        raw = self._i2c_read(1, label='status')
         return (raw[0] if raw else 0xFF) == 0x01
 
     def _probe_fetch_ack(self):
         """Read and validate the ACK frame. Only call when status is ready."""
-        raw = bytearray(self._i2c.i2c_read([], 7)['response'])
+        raw = self._i2c_read(7, label='ack')
         # The I2C read includes the leading status byte, so a good ACK is
         # 0x01 followed by the 6 ACK bytes.
         return len(raw) >= 7 and raw[0] == 0x01 and list(raw[1:]) == PN532_ACK
 
     def _probe_fetch_response(self, expected_cmd_resp, read_len):
         """Read and parse a response frame. Only call when status is ready."""
-        raw = bytearray(self._i2c.i2c_read([], read_len)['response'])
+        raw = self._i2c_read(read_len, label='response')
         return self._check_frame(raw, expected_cmd_resp)
 
     def _probe_send_abort(self):
         """Write a bare ACK frame to cancel the command in flight."""
-        self._i2c.i2c_write(list(PN532_ACK))
+        self._i2c_write(list(PN532_ACK), label='abort')
 
     def _read_ack(self, timeout=1.0, poll_interval=0.005):
         """
@@ -1226,9 +1336,11 @@ class PN532Driver(_PN532Base):
         deadline = self._now() + timeout
         while self._now() < deadline:
             try:
-                ready_result = self._i2c.i2c_read([], 1)
-                ready_raw = bytearray(ready_result['response'])
+                ready_raw = self._i2c_read(1, label='status')
                 status = ready_raw[0] if ready_raw else 0xFF
+            except I2CStatusError as e:
+                logger.info("[%s pn532/i2c] _read_ack: ready read failed: %s", self._name, e)
+                return False
             except Exception as e:
                 logger.error("[%s pn532/i2c] _read_ack: ready read failed: %s\n%s",
                           self._name, e, traceback.format_exc())
@@ -1241,8 +1353,7 @@ class PN532Driver(_PN532Base):
 
             if status == 0x01:
                 try:
-                    ack_result = self._i2c.i2c_read([], 7)
-                    raw = bytearray(ack_result['response'])
+                    raw = self._i2c_read(7, label='ack')
                     ack = list(raw[1:])
                     ok = len(raw) >= 7 and raw[0] == 0x01 and ack == PN532_ACK
                     if self._debug >= 4:
@@ -1251,6 +1362,9 @@ class PN532Driver(_PN532Base):
                                     ' '.join('%02X' % b for b in raw),
                                     ok)
                     return ok
+                except I2CStatusError as e:
+                    logger.info("[%s pn532/i2c] _read_ack: ACK read failed: %s", self._name, e)
+                    return False
                 except Exception as e:
                     logger.error("[%s pn532/i2c] _read_ack: ACK read failed: %s\n%s",
                               self._name, e, traceback.format_exc())
@@ -1283,9 +1397,11 @@ class PN532Driver(_PN532Base):
         deadline = self._now() + timeout
         while self._now() < deadline:
             try:
-                result = self._i2c.i2c_read([], 1)
-                raw1 = bytearray(result['response'])
+                raw1 = self._i2c_read(1, label='status')
                 pn_status = raw1[0] if raw1 else 0xFF
+            except I2CStatusError as e:
+                logger.info("[%s pn532/i2c] _recv: poll failed: %s", self._name, e)
+                return None
             except Exception as e:
                 logger.error("[%s pn532/i2c] _recv: poll failed: %s\n%s",
                           self._name, e, traceback.format_exc())
@@ -1299,8 +1415,7 @@ class PN532Driver(_PN532Base):
 
             if pn_status == 0x01:
                 try:
-                    params = self._i2c.i2c_read([], read_len)
-                    raw = bytearray(params['response'])
+                    raw = self._i2c_read(read_len, label='response')
                     payload = self._check_frame(raw, expected_cmd_resp)
                     if self._debug >= 4:
                         status_byte = raw[0] if raw else 0xFF
@@ -1320,6 +1435,9 @@ class PN532Driver(_PN532Base):
                                 self._name, expected_cmd_resp, status_byte,
                                 ' '.join('%02X' % b for b in raw) if raw else '(empty)')
                     return payload
+                except I2CStatusError as e:
+                    logger.info("[%s pn532/i2c] _recv: DATA read failed: %s", self._name, e)
+                    return None
                 except Exception as e:
                     logger.error("[%s pn532/i2c] _recv: DATA read failed: %s\n%s",
                               self._name, e, traceback.format_exc())
@@ -1345,7 +1463,7 @@ class PN532Driver(_PN532Base):
         """
         self._require_low_level_debug()
         payload = [b & 0xFF for b in data]
-        self._i2c.i2c_write(payload)
+        self._i2c_write(payload, label='raw_write')
         return payload
 
     def low_level_raw_read(self, length):
@@ -1355,14 +1473,13 @@ class PN532Driver(_PN532Base):
         The first byte returned by PN532 I2C reads is the PN532 status byte.
         """
         self._require_low_level_debug()
-        result = self._i2c.i2c_read([], length)
-        return list(bytearray(result.get('response', [])))
+        return list(self._i2c_read(length, label='raw_read'))
 
     def low_level_command_write(self, cmd_and_params):
         """Build and write a PN532 command frame without reading ACK/response."""
         self._require_low_level_debug()
         frame = self.low_level_command_frame(cmd_and_params)
-        self._i2c.i2c_write(frame)
+        self._i2c_write(frame, label='raw_cmd')
         return frame
 
     def low_level_ready_read(self):
@@ -1793,7 +1910,11 @@ def _ll_next(gcmd, label, command_base, next_args):
 
 def _ll_write(gcmd, reader, label, op, data):
     _ll_response(gcmd, label, "%s WRITE before: %s" % (op, _ll_hex(data)))
-    written = reader.low_level_raw_write(data)
+    try:
+        written = reader.low_level_raw_write(data)
+    except I2CStatusError as e:
+        # Anything but gcmd.error reaching the gcode dispatcher shuts Klipper down
+        raise gcmd.error("[%s]: %s WRITE failed: %s" % (label, op, e))
     _ll_response(gcmd, label, "%s WRITE after: OK" % op)
     return written
 
@@ -1806,7 +1927,10 @@ def _ll_command_write(gcmd, reader, label, op, cmd_and_params):
 
 def _ll_read(gcmd, reader, label, op, length):
     _ll_response(gcmd, label, "%s READ before: %d byte(s)" % (op, length))
-    data = reader.low_level_raw_read(length)
+    try:
+        data = reader.low_level_raw_read(length)
+    except I2CStatusError as e:
+        raise gcmd.error("[%s]: %s READ failed: %s" % (label, op, e))
     _ll_response(gcmd, label, "%s READ after: %s" % (op, _ll_hex(data)))
     return data
 

@@ -72,6 +72,132 @@ class Upgrades:
 
         self.upgrade(cfg, upgrade_path[1], to_version)
 
+
+    HTLF_SELECTOR_ROTATION_DISTANCE = 360.0 # Selector distances are cam degrees
+
+    def upgrade_4_0_to_4_1(self, cfg):
+        self._upgrade_htlf_selector_to_degrees(cfg)
+
+    def _upgrade_htlf_selector_to_degrees(self, cfg):
+        """
+        HTLF moved its selector to rotation_distance 360 with CAD geometry in cam degrees. A
+        refresh keeps the old rotation_distance but renders the new degree-based CAD lines, so
+        switch rotation_distance to match. Selector speeds are deliberately left alone.
+        """
+        for section in cfg.sections():
+            if not section.startswith("mmu_unit "):
+                continue
+            if (cfg.get(section, "vendor") or "").strip().lower() != "htlf":
+                continue
+
+            unit = section[len("mmu_unit "):]
+            stepper = "mmu_stepper %s" % (cfg.get(section, "selector_stepper") or "%s_selector" % unit)
+            if not cfg.has_option(stepper, "rotation_distance"):
+                continue
+
+            old_rd = float(cfg.get(stepper, "rotation_distance"))
+            if old_rd == self.HTLF_SELECTOR_ROTATION_DISTANCE:
+                continue
+
+            logging.warning(
+                "HTLF unit '%s': selector rotation_distance changed from %s to %g (cam degrees). "
+                "Re-run MMU_CALIBRATE_ROTARY_SELECTOR",
+                unit, cfg.get(stepper, "rotation_distance"), self.HTLF_SELECTOR_ROTATION_DISTANCE,
+            )
+            cfg.set(stepper, "rotation_distance", "%g" % self.HTLF_SELECTOR_ROTATION_DISTANCE)
+
+            # Hand-set mm geometry predates descending cam support, so let the new defaults through
+            params = "mmu_unit_parameters %s" % unit
+            for option in ("cad_gate0_pos", "cad_gate_width", "cad_selector_tolerance"):
+                if cfg.has_option(params, option):
+                    logging.warning("HTLF unit '%s': removing %s (now set by the cam angle)", unit, option)
+                    cfg.remove_option(params, option)
+
+    def upgrade_4_1_to_4_2(self, cfg):
+        self._upgrade_vvd_always_gripped(cfg)
+
+    def _upgrade_vvd_always_gripped(self, cfg):
+        """
+        ViViD has no filament release, but 4.0/4.1 rendered filament_always_gripped: 0 and a
+        refresh keeps the installed value, so force it on.
+        """
+        for section in cfg.sections():
+            if not section.startswith("mmu_unit "):
+                continue
+            if (cfg.get(section, "vendor") or "").strip().lower() != "vvd":
+                continue
+            if (cfg.get(section, "filament_always_gripped") or "").strip() == "1":
+                continue
+
+            logging.warning("VVD unit '%s': filament_always_gripped changed to 1 (ViViD cannot release filament)",
+                            section[len("mmu_unit "):])
+            cfg.set(section, "filament_always_gripped", "1")
+
+    def upgrade_4_2_to_4_3(self, cfg):
+        self._upgrade_servo_cutter_blade_pos(cfg)
+        self._upgrade_purge_settings(cfg)
+
+    def _upgrade_purge_settings(self, cfg):
+        """
+        Blobifier purges the volume Happy Hare calculates, so its own copies of those settings go:
+        the modifier becomes purge_volume_multiplier and the rest have no equivalent.
+        _MMU_PURGE's extra length takes Blobifier's name for the same thing.
+        """
+        section = "gcode_macro _MMU_PURGE_VARS"
+        if cfg.has_option(section, "variable_extra_purge_length"):
+            cfg.rename_option(section, "variable_extra_purge_length", "variable_purge_length_addition")
+
+        section = "gcode_macro _BLOBIFIER_VARS"
+        if not cfg.has_section(section):
+            return
+
+        def take(option):
+            if not cfg.has_option(section, option):
+                return None
+            try:
+                value = float(cfg.get(section, option))
+            except (TypeError, ValueError):
+                value = None
+            cfg.remove_option(section, option)
+            return value
+
+        modifier = take("variable_purge_length_modifier")
+        if modifier is not None and modifier >= 0 and modifier != 1.0 and cfg.has_section("mmu_parameters"):
+            logging.warning("Blobifier: purge_length_modifier %g moved to purge_volume_multiplier in mmu_parameters",
+                            modifier)
+            cfg.set("mmu_parameters", "purge_volume_multiplier", "%g" % modifier)
+
+        residual = take("variable_include_extruder_residual")
+        if residual is not None and not residual:
+            logging.warning("Blobifier: include_extruder_residual removed. The toolhead_residual_filament and "
+                            "cut fragment are now always purged")
+
+        purge_length = take("variable_purge_length")
+        if purge_length is not None and purge_length != 150:
+            logging.warning("Blobifier: purge_length %g removed. Without a slicer purge volume Blobifier purges "
+                            "what Happy Hare calculates, use PURGE_LENGTH= to override", purge_length)
+
+    def _upgrade_servo_cutter_blade_pos(self, cfg):
+        """
+        The servo cutter's feed_length was measured from the parked filament; blade_pos is
+        measured from the gate homing endstop, so add the first unit's gate_parking_distance.
+        """
+        section = "gcode_macro _MMU_SERVO_CUTTER_VARS"
+        if not cfg.has_option(section, "variable_feed_length"):
+            return
+
+        units = (cfg.get("mmu_machine", "units") or "").replace(",", " ").split()
+        params = "mmu_unit_parameters %s" % units[0] if units else None
+        if params and cfg.has_option(params, "gate_parking_distance") and not cfg.has_option(section, "variable_blade_pos"):
+            feed = float(cfg.get(section, "variable_feed_length"))
+            blade = feed + float(cfg.get(params, "gate_parking_distance"))
+            logging.warning("Servo cutter: feed_length %g replaced by blade_pos %g (from the gate homing endstop)",
+                            feed, blade)
+            cfg.set(section, "variable_blade_pos", "%g" % blade)
+        else:
+            logging.warning("Servo cutter: feed_length removed. Check blade_pos (from the gate homing endstop)")
+        cfg.remove_option(section, "variable_feed_length")
+
 # Upgrade from v3 is possible but difficult and requires a lot of testing. Therefore for
 # now I'm going to assume at least a v4.0.0 starting point for sanity. In case I ever
 # add upgrade from previous versions, the logic is mostly here:

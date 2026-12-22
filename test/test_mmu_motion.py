@@ -14,10 +14,9 @@
 #   - TOOLHEAD extrusion: its E-axis delta advances filament only while the MMU gear is
 #     synchronized to the extruder, matching print-time movement.
 #
-# Geometry is the model's DEFAULT_LAYOUT: park -100, entry -50, gate/exit 0. The entry
-# switch sits BETWEEN the park point and the gate sensor, so a parked filament leaves it
-# clear - which is what Happy Hare requires (its preload failure tail marks a gate
-# GATE_UNKNOWN when the entry switch is still covered afterwards).
+# Geometry is the model's DEFAULT_LAYOUT: entry -150, park -100, gate/exit 0. The entry
+# switch sits upstream of the gear and the park point, so a parked filament keeps it
+# covered.
 #
 # REALISTIC STARTING POSITIONS MATTER. A gate can only be preloaded from a state where
 # the filament is ALREADY past the entry switch, because that is what a user pushing
@@ -35,7 +34,7 @@
 import logging
 import unittest
 
-from test.hh import session
+from test.hh import cfg, profiles, session
 from test.hh.filament import TIP_PARKED, TIP_PRESENTED
 
 # Past the entry switch (-50): the only state a preload can realistically start from
@@ -57,9 +56,11 @@ GATE_AVAILABLE = 1
 class MotionTestCase(unittest.TestCase):
     # This suite exercises Box Turtle's real split exit/shared-exit geometry.
     PROFILE = 'boxturtle'
+    # Extra session() kwargs, e.g. the Kalico-generation emulation
+    SESSION_KWARGS = {}
 
     def setUp(self):
-        self.hh = session(self.PROFILE)
+        self.hh = session(self.PROFILE, **self.SESSION_KWARGS)
         self.hh.boot()
         self.assertEqual(self.hh.errors, [], 'bootup was not clean')
         self.fil = self.hh.filament()
@@ -78,6 +79,25 @@ class TestModelItself(MotionTestCase):
         self.hh.place_filament(0, position=entry + 1.0)
         self.assertTrue(self.fil.triggered('mmu_entry_0'))
         self.assertFalse(self.fil.triggered('mmu_exit_0'))
+
+    def test_extrusion_stops_tip_short_of_the_residual_and_retains_full_travel(self):
+        self.hh.mmu.mmu_unit(0).toolhead_wrapper.p.toolhead_residual_filament = 22.5
+        nozzle = self.fil._nozzle_position(0) - 22.5
+        self.hh.place_filament(0, position=nozzle - 2.)
+        observed = []
+        self.fil.observers.append(lambda gate, delta, tip, tail: observed.append(delta))
+        self.fil.advance(0, 20., motor_mode='extruder')
+        self.assertAlmostEqual(self.fil.tip[0], nozzle)
+        self.assertEqual(observed, [20.])
+        self.fil.advance(0, -5., motor_mode='extruder')
+        self.assertAlmostEqual(self.fil.tip[0], nozzle - 5.)
+
+    def test_stepper_rounds_negative_positions_to_nearest_step(self):
+        """As Klipper does - truncating toward zero miscounts a move that crosses it."""
+        stepper = self.hh.printer.lookup_object('toolhead').get_extruder().extruder_stepper.stepper
+        start = stepper.get_mcu_position()
+        stepper.harness_note_motion(-10.6 * stepper.get_step_dist())
+        self.assertEqual(stepper.get_mcu_position() - start, -11)
 
     def test_parked_state_is_coherent(self):
         """
@@ -126,11 +146,191 @@ class TestModelItself(MotionTestCase):
         self.assertIsNone(self.fil.trip_distance(0, 50., ['mmu_exit_0']),
                           'a 50mm move cannot reach a sensor 100mm away')
 
+    def test_loaded_buffer_absorbs_relative_motion_and_retains_overtravel(self):
+        start = self.fil._nozzle_position(0) - 30.
+        self.fil._set_sensor = None
+        geometry = next(iter(self.fil.buffers.values()))
+        geometry['maxrange'] = 12.
+        geometry['compression_travel'] = 10.
+        geometry['tension_travel'] = 2.
+        self.fil.place(0, start)
+        self.fil._gripped = lambda gate: True
+        self.fil._drive_mode = lambda gate: 'gear'
+        self.assertTrue(self.fil.triggered('filament_tension', 0))
+        self.assertAlmostEqual(self.fil.trip_distance(0, 12., ['filament_compression'])[1], 10.)
+        for delta, travel, excess in [(12,12,0),(3,12,3),(-3,12,0),(-12,0,0),(-2,0,-2),(2,0,0)]:
+            self.fil.advance(0, delta)
+            self.assertEqual(self.fil.tip[0], start)
+            self.assertAlmostEqual(geometry['travel'][0], travel)
+            self.assertAlmostEqual(self.fil.unabsorbed[0], excess)
+            self.assertEqual(self.fil.triggered('filament_compression',0),travel >= 10.)
+        self.fil.advance(0, 12.)
+        self.fil._drive_mode = lambda gate: 'extruder'
+        self.fil.advance(0, 5.)
+        self.assertEqual(geometry['travel'][0], 7.)
+        self.assertEqual(self.fil.tip[0], start + 5.)
+        self.fil._drive_mode = lambda gate: 'synced'
+        self.fil.advance(0, 10.)
+        self.assertEqual(geometry['travel'][0], 7.)
+        self.fil._drive_mode = lambda gate: 'gear'
+        self.fil.advance(0, 2., 'toolhead extrusion')
+        self.assertEqual(geometry['travel'][0], 5.)
+        self.assertEqual(self.fil.tip[0], start + 17.)
+        self.fil.place(0, start)
+        self.assertEqual(geometry['travel'][0], 0.)
+        self.assertEqual(geometry['excess'][0], 0.)
+
+    def test_buffer_contact_preserves_excess_before_grip_confirmation(self):
+        self.fil._set_sensor = None
+        self.fil._gripped = lambda gate: False
+        self.fil._drive_mode = lambda gate: 'gear'
+        geometry = next(iter(self.fil.buffers.values()))
+        self.fil.place(0, geometry['entry'])
+        self.fil.advance(0, 15., 'homing -> unit0:filament_compression')
+        self.assertEqual(geometry['travel'][0], 12.)
+        self.assertEqual(geometry['excess'][0], 3.)
+        self.assertEqual(self.fil.unabsorbed[0], 3.)
+        trip = self.fil.trip_distance(0, -20., ['filament_tension'])
+        self.assertAlmostEqual(trip[1], 13.)
+        self.fil.advance(0, 1., 'toolhead extrusion')
+        self.fil._gripped = lambda gate: self.fil.tip[gate] > geometry['entry']
+        self.assertEqual(geometry['travel'][0], 12.)
+        self.assertEqual(geometry['excess'][0], 2.)
+        self.fil.advance(0, -2.)
+        self.assertEqual(geometry['travel'][0], 12.)
+        self.assertEqual(geometry['excess'][0], 0.)
+
+    def test_buffer_spring_defaults_and_centered_thresholds(self):
+        from types import SimpleNamespace
+        from test.hh.filament import FilamentPath
+        for spring, rest in [('tension',0),('neutral',6),('compression',12),(-1,0),(0,6),(1,12)]:
+            buffer = SimpleNamespace(name='unit0', buffer_spring_state=spring,
+                buffer_range=8., buffer_maxrange=12., proportional_sensor=None)
+            unit = SimpleNamespace(name='unit0', first_gate=0, num_gates=1, buffer=buffer)
+            model = FilamentPath(1).configure_buffers([unit], gripped=lambda gate: True)
+            geometry = model.buffers['unit0']
+            self.assertEqual(geometry['travel'][0],rest)
+            self.assertEqual(geometry['tension_travel'],2.)
+            self.assertEqual(geometry['compression_travel'],10.)
+            model.advance(0,3.)
+            model.place(0,-100.)
+            self.assertEqual(geometry['travel'][0],rest)
+            self.assertEqual(geometry['excess'][0],0.)
+
+    def test_buffer_relaxes_only_after_tip_leaves_extruder_grip(self):
+        from types import SimpleNamespace
+        from test.hh.filament import FilamentPath
+        for spring, rest, initial in [('tension',0.,10.), ('neutral',6.,10.), ('compression',12.,2.)]:
+            with self.subTest(spring=spring):
+                buffer = SimpleNamespace(name='unit0', buffer_spring_state=spring,
+                    buffer_range=8., buffer_maxrange=12., proportional_sensor=None)
+                unit = SimpleNamespace(name='unit0', first_gate=0, num_gates=1, buffer=buffer)
+                model = FilamentPath(1)
+                model._extruder_position = lambda gate: 700.
+                model.configure_buffers([unit], gripped=lambda gate: model.tip[gate]>=700.)
+                model.place(0,705.)
+                geometry = model.buffers['unit0']
+                model._set_buffer_travel(geometry,0,initial)
+                model.advance(0,-3.,motor_mode='synced')
+                self.assertEqual(geometry['travel'][0],initial)
+                model.advance(0,-4.,motor_mode='synced')
+                expected = initial+max(-2.,min(2.,rest-initial))
+                self.assertEqual(geometry['travel'][0],expected)
+                self.assertFalse(geometry['contact'][0])
+                model.advance(0,-20.,motor_mode='gear')
+                self.assertEqual(geometry['travel'][0],rest)
+                self.assertEqual(geometry['excess'][0],0.)
+                if spring == 'tension':
+                    self.assertTrue(model._buffer_triggered('unit0:filament_tension',0))
+
+    def test_compression_home_uses_gears_at_calibrated_bowden_endpoint(self):
+        from types import SimpleNamespace
+        from test.hh.filament import FilamentPath
+        buffer = SimpleNamespace(name='unit0', buffer_spring_state='tension',
+            buffer_range=8., buffer_maxrange=13., proportional_sensor=None)
+        unit = SimpleNamespace(name='unit0', first_gate=0, num_gates=1, buffer=buffer)
+        model = FilamentPath(1, layout={'extruder_entry':700.})
+        model._extruder_position = lambda gate: 700.
+        model.configure_buffers([unit])
+        model.place(0,680.)
+        travel = model._buffer_trip_distance(0,100.,'unit0:filament_compression',True)
+        self.assertAlmostEqual(travel,30.5)
+        model.advance(0,20.,'homing -> unit0:filament_compression',motor_mode='gear')
+        self.assertAlmostEqual(model.buffers['unit0']['travel'][0],0.)
+        model.advance(0,10.5,'homing -> unit0:filament_compression',motor_mode='gear')
+        self.assertAlmostEqual(model.buffers['unit0']['travel'][0],10.5)
+        self.assertTrue(model._buffer_triggered('unit0:filament_compression',0))
+
+    def test_free_gear_retraction_takes_up_buffer_before_moving_tip(self):
+        from types import SimpleNamespace
+        from test.hh.filament import FilamentPath
+        buffer = SimpleNamespace(name='unit0',buffer_spring_state='tension',
+            buffer_range=8.,buffer_maxrange=13.,proportional_sensor=None)
+        unit = SimpleNamespace(name='unit0',first_gate=0,num_gates=1,buffer=buffer)
+        model = FilamentPath(1).configure_buffers([unit])
+        model.place(0,690.)
+        model._set_buffer_travel(model.buffers['unit0'],0,2.5)
+        model.advance(0,-2.,motor_mode='gear')
+        self.assertEqual(model.tip[0],690.)
+        self.assertEqual(model.buffers['unit0']['travel'][0],.5)
+        model.advance(0,-2.,motor_mode='gear')
+        self.assertEqual(model.tip[0],688.5)
+        self.assertEqual(model.buffers['unit0']['travel'][0],0.)
+
+    def test_sync_does_not_feed_another_units_proportional_buffer(self):
+        from types import SimpleNamespace
+        from test.hh.filament import FilamentPath
+        units = []
+        for gate in range(2):
+            name = 'unit%d' % gate
+            buffer = SimpleNamespace(name=name, buffer_spring_state='neutral',
+                buffer_range=8., buffer_maxrange=12., proportional_sensor=object())
+            units.append(SimpleNamespace(name=name, first_gate=gate, num_gates=1, buffer=buffer))
+        model = FilamentPath(2).configure_buffers(units, selected_gate=lambda: 0)
+        readings = []
+        model._set_buffer_value = lambda name, value: readings.append((name,value))
+        model.sync(0)
+        self.assertEqual(readings, [('unit0',0.)])
+
+    def test_free_filament_clears_excess_and_contact_only_counts_overrun(self):
+        self.fil._set_sensor = None
+        self.fil.buffers.clear()
+        self.fil._gripped = lambda gate: False
+        self.fil._extruder_position = lambda gate: 800.
+        self.fil._drive_mode = lambda gate: 'gear'
+        self.fil.place(0, 780.)
+        self.fil.unabsorbed[0] = -5.
+        self.fil.advance(0, 10.)
+        self.assertEqual(self.fil.unabsorbed[0], 0.)
+        self.fil.advance(0, 15.)
+        self.assertEqual(self.fil.tip[0], 800.)
+        self.assertEqual(self.fil.unabsorbed[0], 5.)
+        self.fil.advance(0, -8.)
+        self.assertEqual(self.fil.tip[0], 797.)
+        self.assertEqual(self.fil.unabsorbed[0], 0.)
+
+    def test_without_buffer_reports_reversible_mismatch(self):
+        self.fil._set_sensor = None
+        self.fil.buffers.clear()
+        self.fil.place(0, 800.)
+        self.fil._gripped = lambda gate: True
+        self.fil._drive_mode = lambda gate: 'gear'
+        self.fil.advance(0, 3.)
+        self.assertEqual(self.fil.unabsorbed[0], 3.)
+        self.assertEqual(self.fil.tip[0], 800.)
+        self.fil.advance(0, -3.)
+        self.assertEqual(self.fil.unabsorbed[0], 0.)
+        self.fil.advance(0, -2.)
+        self.assertEqual(self.fil.tip[0], 800.)
+        self.assertEqual(self.fil.unabsorbed[0], -2.)
+        self.fil.advance(0, 2.)
+        self.assertEqual(self.fil.unabsorbed[0], 0.)
+
     def test_tension_sprung_buffer_uses_configured_travel(self):
-        """Only contact during extruder homing can build compression."""
+        """Ordinary gear moves build compression after contact with stationary gears."""
         buffer = self.hh.mmu.mmu_machine.units[0].buffer
-        entry = self.fil.layout['extruder_entry']
-        compression = entry + buffer.buffer_maxrange * 0.7
+        entry = self.fil._extruder_position(0)
+        compression = entry + (buffer.buffer_maxrange + buffer.buffer_range) / 2
 
         self.assertAlmostEqual(self.fil.position('filament_compression'), compression)
 
@@ -139,21 +339,20 @@ class TestModelItself(MotionTestCase):
         self.assertFalse(self.hh.sensor('filament_compression').present)
 
         self.hh.place_filament(0, position=entry)
-        self.assertFalse(self.hh.sensor('filament_tension').present)
+        self.assertTrue(self.hh.sensor('filament_tension').present)
         self.assertFalse(self.hh.sensor('filament_compression').present)
 
-        # A calibrated Bowden move can overshoot the nominal coordinate without
-        # proving that the filament has contacted the extruder. It must not squeeze
-        # the buffer merely because the model's absolute tip position passed entry.
         self.fil.advance(0, buffer.buffer_maxrange, 'move')
+        self.assertEqual(self.fil.tip[0],entry)
         self.assertFalse(self.hh.sensor('filament_tension').present)
-        self.assertFalse(self.hh.sensor('filament_compression').present)
+        self.assertTrue(self.hh.sensor('filament_compression').present)
+        self.hh.place_filament(0, position=entry)
 
         trip = self.fil.trip_distance(
             0, buffer.buffer_maxrange,
             ['unit0:filament_compression'],
         )
-        self.assertAlmostEqual(trip[1], buffer.buffer_maxrange * 0.7)
+        self.assertAlmostEqual(trip[1], (buffer.buffer_maxrange + buffer.buffer_range) / 2)
         self.fil.advance(0, trip[1], 'homing -> unit0:filament_compression')
         self.assertFalse(self.hh.sensor('filament_tension').present)
         self.assertTrue(self.hh.sensor('filament_compression').present)
@@ -197,11 +396,30 @@ class TestGateMapCommand(MotionTestCase):
         self.assertEqual(mmu.gate_spool_id[1], -1)
         self.assertEqual(mmu.gate_spool_rfid[1], '')
 
-        # Clearing is transition-based: metadata may intentionally be added later
+        # Only AVAILABLE=0 clears: metadata may intentionally be added later
         # without first changing the gate away from EMPTY.
         self.hh.run_gcode('MMU_GATE_MAP GATE=1 MATERIAL=PETG RFID=deadbeef')
         self.assertEqual(mmu.gate_material[1], 'PETG')
         self.assertEqual(mmu.gate_spool_rfid[1], 'DEADBEEF')
+
+    def test_available_0_clears_a_gate_already_empty(self):
+        mmu = self.hh.mmu
+        self.hh.run_gcode('MMU_GATE_MAP GATE=1 AVAILABLE=1 MATERIAL=PLA COLOR=ff0000 SPOOLID=7')
+        mmu.gate_maps.set_gate_status(1, GATE_EMPTY, clear_attributes=False)
+
+        self.hh.run_gcode('MMU_GATE_MAP GATE=1 AVAILABLE=0')
+
+        self.assertEqual(mmu.gate_material[1], '')
+        self.assertEqual(mmu.gate_color[1], '')
+        self.assertEqual(mmu.gate_spool_id[1], -1)
+
+    def test_gate_map_without_temp_keeps_the_temperature(self):
+        mmu = self.hh.mmu
+        self.hh.run_gcode('MMU_GATE_MAP GATE=1 TEMP=240')
+
+        self.hh.run_gcode('MMU_GATE_MAP GATE=1 AVAILABLE=1')
+
+        self.assertEqual(mmu.gate_temperature[1], 240)
 
     def test_gate_map_rejects_invalid_or_multiple_rfid_values(self):
         mmu = self.hh.mmu
@@ -308,6 +526,54 @@ class TestEveryDriveModeMovesFilament(MotionTestCase):
         pos[3] += self.MOVE
         self.hh.mmu.toolhead.move(pos, 25.)
         self.assertAlmostEqual(self.fil.tip[0] - before, 0., places=3)
+
+
+class TestExtruderSyncAccel(MotionTestCase):
+    """
+    A gear-led synced move (gear+extruder) takes extruder_sync_accel, capped by extruder_accel.
+    It used to take max(gear_from_filament_buffer_accel, gear_load_accel), so on a unit with no
+    filament buffer the acceleration came from a parameter that was not even in its config.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.hh.place_filament(0, position=TIP_AT_GATE)
+        self.hh.run_gcode('MMU_PRELOAD GATE=0')
+        self.hh.heat_extruder(220)
+        self.hh.mmu.select_gate(0)
+        self.assertEqual(self.hh.errors, [])
+
+    def accel_of_gear_led_synced_move(self):
+        drive = self.hh.mmu.drive()
+        real = drive.move
+        accels = []
+
+        def spy(dist, speed, accel, *args, **kwargs):
+            accels.append(accel)
+            return real(dist, speed, accel, *args, **kwargs)
+
+        drive.move = spy
+        try:
+            self.hh.run_gcode('MMU_TEST_MOVE MOVE=20 MOTOR=gear+extruder')
+        finally:
+            del drive.move
+        self.assertEqual(self.hh.errors, [])
+        self.assertEqual(len(accels), 1)
+        return accels[0]
+
+    def test_the_default_is_rendered(self):
+        self.assertIn('extruder_sync_accel        : 400', cfg.render(profiles.get(self.PROFILE))['config/base/mmu.cfg'])
+        self.assertEqual(self.hh.mmu.p.extruder_sync_accel, 400.)
+
+    def test_gear_led_synced_move_uses_extruder_sync_accel(self):
+        self.hh.mmu.p.extruder_sync_accel = 250.
+        self.hh.mmu.mmu_unit().p.gear_from_filament_buffer_accel = 900.
+        self.assertEqual(self.accel_of_gear_led_synced_move(), 250.)
+
+    def test_extruder_accel_still_caps_it(self):
+        self.hh.mmu.p.extruder_sync_accel = 2000.
+        self.hh.mmu.p.extruder_accel = 300.
+        self.assertEqual(self.accel_of_gear_led_synced_move(), 300.)
 
 
 class TestQuietPlacement(MotionTestCase):
@@ -428,6 +694,106 @@ class TestLoadGate(MotionTestCase):
         with self.assertRaises(Exception):
             self.hh.mmu._load_gate()
         self.assertEqual(self.hh.mmu.gate_status[0], GATE_EMPTY)
+
+    def test_kalico_homing_drives_homing_move_directly(self):
+        """
+        Klipper versions whose manual_home predates the probe_pos argument (Kalico,
+        mainline v0.13.0-111) return no trigger position either: going through
+        manual_home, homing_move runs with probe_pos=False and reports the move
+        TARGET as the position - a bowden calibration on Kalico measured the
+        2000mm homing max instead of the ~1200mm tube length. do_homing_move
+        therefore introspects manual_home's signature and, when probe_pos is
+        absent, drives HomingMove directly (the approach the verified v3 code
+        used on Kalico), passing probe_pos through, and never calls manual_home.
+        Klipper versions with the probe_pos parameter keep using manual_home.
+
+        Simulate the old generation by swapping the fake PrinterHoming's
+        manual_home for a probe_pos-less version that returns the move target,
+        as the old implementations did. The signature IS the branch condition,
+        so no fork marker object is involved; record any manual_home call
+        (there must be none) and assert the move goes through
+        HomingMove.homing_move with probe_pos.
+        """
+        # Local import: the fake klippy tree (and hence `extras`) only exists on
+        # sys.path once the session in setUp has installed the overlay.
+        from extras.homing import HomingMove
+        printer = self.hh.printer
+        homing = printer.lookup_object('homing')
+        manual_home_calls = []
+        original_manual_home = homing.manual_home
+
+        def legacy_manual_home(toolhead, endstops, movepos, speed,
+                               triggered, check_triggered):
+            # Old-generation signature: no probe_pos, and the move target is
+            # what the caller ends up with.
+            manual_home_calls.append((movepos, speed))
+            hmove = HomingMove(printer, endstops, toolhead)
+            hmove.homing_move(movepos, speed, probe_pos=False,
+                              triggered=triggered, check_triggered=check_triggered)
+            return movepos
+        homing.manual_home = legacy_manual_home
+
+        moves = []
+        original_homing_move = HomingMove.homing_move
+
+        def recording_homing_move(self, movepos, speed, probe_pos=False,
+                                  triggered=True, check_triggered=True):
+            moves.append((probe_pos, triggered, check_triggered))
+            return original_homing_move(self, movepos, speed, probe_pos=probe_pos,
+                                        triggered=triggered,
+                                        check_triggered=check_triggered)
+
+        try:
+            HomingMove.homing_move = recording_homing_move
+            overshoot = self.hh.mmu._load_gate()
+        finally:
+            HomingMove.homing_move = original_homing_move
+            homing.manual_home = original_manual_home
+
+        self.assertEqual(manual_home_calls, [],
+                         'do_homing_move must not use a manual_home that lacks '
+                         'the probe_pos parameter')
+        self.assertEqual(len(moves), 1)
+        probe_pos, triggered, check_triggered = moves[0]
+        self.assertTrue(probe_pos,
+                        'old-generation homing must pass probe_pos through, or '
+                        'the move target is reported as the trigger position')
+        self.assertEqual(self.hh.mmu.filament_pos, FILAMENT_POS_HOMED_GATE)
+        self.assertEqual(overshoot, 0.0)
+        self.assertEqual(self.hh.errors, [])
+
+    def test_kalico_homing_move_requiring_gcmd(self):
+        """
+        Newer Kalico made gcmd a required HomingMove argument (and manual_home
+        still has no probe_pos), so the direct HomingMove path must supply one.
+        """
+        import extras.mmu_stepper as mmu_stepper
+        from extras.homing import HomingMove
+        homing = self.hh.printer.lookup_object('homing')
+        original_manual_home = homing.manual_home
+        gcmds = []
+
+        class GcmdHomingMove(HomingMove):
+            def __init__(self, printer, endstops, toolhead, gcmd):
+                gcmds.append(gcmd)
+                HomingMove.__init__(self, printer, endstops, toolhead)
+
+        def kalico_manual_home(toolhead, endstops, pos, speed,
+                               triggered, check_triggered, gcmd):
+            raise AssertionError('manual_home must not be used')
+
+        try:
+            mmu_stepper.HomingMove = GcmdHomingMove
+            homing.manual_home = kalico_manual_home
+            self.hh.mmu._load_gate()
+        finally:
+            mmu_stepper.HomingMove = HomingMove
+            homing.manual_home = original_manual_home
+
+        self.assertEqual(len(gcmds), 1)
+        self.assertIsNotNone(gcmds[0])
+        self.assertEqual(self.hh.mmu.filament_pos, FILAMENT_POS_HOMED_GATE)
+        self.assertEqual(self.hh.errors, [])
 
 
 class TestCheckGate(MotionTestCase):
@@ -645,6 +1011,44 @@ class TestPreload(MotionTestCase):
         banners = [l for l in self.hh.console[at:] if l.lower().startswith('ejecting')]
         self.assertEqual(banners, ['Ejecting gate 1...'])
         self.assertEqual(self.hh.mmu.gate_status[1], GATE_EMPTY)
+
+    def test_blind_eject_does_not_rewind_espooler(self):
+        """
+        #715: without an entry sensor the final eject is a blind move, and a rewinding
+        espooler keeps pulling after the gear lets go, dragging the tip off the spool.
+        The entry-sensor homing eject stops at the switch, so it keeps its rewind.
+        """
+        mmu = self.hh.mmu
+        ops = []
+        set_operation = mmu.espooler().set_operation
+        def spy(gate, value, operation):
+            ops.append((gate, operation))
+            return set_operation(gate, value, operation)
+        mmu.espooler().set_operation = spy
+
+        for gate in (1, 2):
+            self.hh.place_filament(gate, position=TIP_AT_GATE)
+            self.hh.run_gcode('MMU_PRELOAD GATE=%d' % gate)
+
+        del ops[:]
+        self.hh.run_gcode('MMU_EJECT GATE=2')
+        self.assertIn((2, 'rewind'), ops)
+
+        # Only the reverse homing off mmu_exit_1, still in the gear's grip, may rewind
+        self.hh.run_gcode('MMU_SENSORS SENSOR=mmu_entry_1 ENABLE=0')
+        del ops[:]
+        self.hh.run_gcode('MMU_EJECT GATE=1')
+        self.assertEqual(ops.count((1, 'rewind')), 1, ops)
+        self.assertEqual(mmu.gate_status[1], GATE_EMPTY)
+
+    def test_blind_eject_stops_a_running_espooler(self):
+        """Suppressing the rewind must still stop one already running, as the eject used to."""
+        self.hh.place_filament(1, position=TIP_AT_GATE)
+        self.hh.run_gcode('MMU_SENSORS SENSOR=mmu_entry_1 ENABLE=0')
+        self.hh.run_gcode('MMU_ESPOOLER GATE=1 OPERATION=rewind')
+        self.assertEqual(self.hh.mmu.espooler().get_operation(1)[0], 'rewind')
+        self.hh.run_gcode('MMU_EJECT GATE=1')
+        self.assertEqual(self.hh.mmu.espooler().get_operation(1)[0], 'off')
 
     def test_a_failed_preload_keeps_an_assigned_spool_id(self):
         """
@@ -874,6 +1278,230 @@ class TestNfcEndstopTrips(unittest.TestCase):
         self.assertIsNotNone(nfc)
         self.assertIsNotNone(switch)
         self.assertLess(nfc, switch[1])
+
+
+def _assert_all_mmu_steppers_on_the_emulator(testcase):
+    # Local import: the fake klippy tree (and hence `extras`) only exists on
+    # sys.path once the session in setUp has installed the overlay.
+    from extras.mmu_stepper import MotionQueuingEmulator
+    printer = testcase.hh.printer
+    testcase.assertIsNone(printer.lookup_object('motion_queuing', None),
+                          'this generation has no motion_queuing module')
+    unit = testcase.hh.mmu.mmu_unit(0)
+    steppers = [d.mmu_gear_stepper for d in unit.drives
+                if d.mmu_gear_stepper is not None]
+    steppers.append(unit.extruder_wrapper.homing_extruder_stepper)
+    for mstepper in steppers:
+        testcase.assertIsInstance(mstepper.motion_queuing, MotionQueuingEmulator,
+                                  'MmuStepper %s must run on the emulator' % mstepper.name)
+
+
+def _assert_step_generator_tracking(testcase):
+    # Old-generation toolheads step every registered generator ahead of the
+    # print time; a manual-mode stepper stepped that way runs its time
+    # cursor ahead of the manual trapq, and the next drip move dies in
+    # stepcompress ("Internal error in stepcompress" on a real Kalico).
+    # Manual-mode steppers must come off the toolhead's step generator list
+    # and return to it when they enter extruder mode.
+    toolhead = testcase.hh.printer.lookup_object('toolhead')
+    testcase.assertTrue(hasattr(toolhead, 'step_generators'),
+                        'this generation\'s toolhead must expose step generators')
+    unit = testcase.hh.mmu.mmu_unit(0)
+    gear = next(d.mmu_gear_stepper for d in unit.drives
+                if d.mmu_gear_stepper is not None)
+    handler = gear.stepper.generate_steps
+    testcase.assertNotIn(handler, toolhead.step_generators,
+                         'a manual-mode stepper must not be stepped by the toolhead')
+    home = unit.extruder_wrapper.homing_extruder_stepper
+    testcase.assertIn(home.stepper.generate_steps, toolhead.step_generators,
+                      'the homing extruder stepper stays with the toolhead')
+    gear.switch_to_extruder_mode()
+    testcase.assertIn(handler, toolhead.step_generators,
+                      'extruder mode follows the toolhead through step generation')
+    gear.switch_to_manual_mode()
+    testcase.assertNotIn(handler, toolhead.step_generators)
+    testcase.assertEqual(testcase.hh.errors, [])
+
+
+def _assert_gcode_axis_step_generator_tracking(testcase):
+    # A manual stepper assigned as a G-code axis must be stepped by the
+    # toolhead exactly like an extruder-mode one: the old-generation
+    # manual_stepper.command_with_gcode_axis registers the step generator
+    # when it assigns the axis and unregisters it when it removes the axis.
+    # Without that, a G1 move on the assigned axis queues movement and
+    # updates the software position without generating a single motor step.
+    toolhead = testcase.hh.printer.lookup_object('toolhead')
+    testcase.assertTrue(hasattr(toolhead, 'step_generators'),
+                        'this generation\'s toolhead must expose step generators')
+    unit = testcase.hh.mmu.mmu_unit(0)
+    gear = next(d.mmu_gear_stepper for d in unit.drives
+                if d.mmu_gear_stepper is not None)
+    handler = gear.stepper.generate_steps
+    stepper = gear.full_name.split()[-1]
+    testcase.assertNotIn(handler, toolhead.step_generators,
+                         'a standalone manual stepper must not be stepped by the toolhead')
+    testcase.hh.run_gcode('MMU_STEPPER STEPPER=%s GCODE_AXIS=A' % stepper)
+    testcase.assertEqual(toolhead.step_generators.count(handler), 1,
+                         'assigning the axis must register the step generator exactly once')
+    testcase.hh.run_gcode('MMU_STEPPER STEPPER=%s GCODE_AXIS=' % stepper)
+    testcase.assertNotIn(handler, toolhead.step_generators,
+                         'removing the axis must unregister the step generator')
+    testcase.hh.run_gcode('MMU_STEPPER STEPPER=%s GCODE_AXIS=A' % stepper)
+    testcase.assertEqual(toolhead.step_generators.count(handler), 1,
+                         'reassigning must register exactly once, not stack a second entry')
+    testcase.assertEqual(testcase.hh.errors, [])
+
+
+class TestKalico(MotionTestCase):
+    """
+    Kalico-generation session: is_kalico() is True from config load (the
+    'danger_options' marker object) and the motion_queuing module does not
+    exist, exactly as on real Kalico - so MmuStepper must take the
+    MotionQueuingEmulator path for its whole life: boot, homing and plain
+    moves.
+    """
+    SESSION_KWARGS = {'kalico': True}
+
+    def test_boot_without_motion_queuing(self):
+        """
+        The pre-fix crash: MmuStepper.__init__ did
+        printer.load_object(config, 'motion_queuing'), which on real Kalico
+        raises "Module 'motion_queuing' not found" and kills boot. The Kalico
+        generation must boot clean, with every MmuStepper on the emulator.
+        """
+        self._assert_all_mmu_steppers_on_the_emulator()
+        self.assertEqual(self.hh.errors, [])
+
+    def _assert_all_mmu_steppers_on_the_emulator(self):
+        _assert_all_mmu_steppers_on_the_emulator(self)
+
+    def test_load_and_park_on_kalico(self):
+        """
+        The load homes through HomingMove; the park is a PLAIN move - the one
+        that must reach the filament model through the emulator's trapq_append
+        (on real Kalico: the chelper trapq and stepcompress), so the tip must
+        end at the configured park exactly as on mainline Klipper.
+        """
+        self.hh.place_filament(0)
+        self.hh.mmu.select_gate(0)
+        self.hh.mmu._load_gate()
+        self.assertEqual(self.hh.mmu.filament_pos, FILAMENT_POS_HOMED_GATE)
+        mmu = self.hh.mmu
+        mmu._park_from_gate(mmu._gate_profile())
+        gate_park = (self.fil.layout['mmu_shared_exit']
+                     + mmu.mmu_unit(0).p.gate_parking_distance)
+        self.assertAlmostEqual(self.fil.tip[0], gate_park, places=2,
+                               msg='the park move never reached the model')
+        self.assertFalse(self.hh.sensor('unit0:mmu_shared_exit').present)
+        self.assertEqual(self.hh.errors, [])
+
+    def test_bootup_disables_idle_gear_steppers(self):
+        """
+        MMU_BOOTUP de-energizes the idle type-B gear steppers. On the
+        pre-set_motors_enable generation this must go through the per-stepper
+        path - on-printer it crashed with "'PrinterStepperEnable' object has
+        no attribute 'set_motors_enable'".
+        """
+        se = self.hh.printer.lookup_object('stepper_enable')
+        self.assertFalse(hasattr(se, 'set_motors_enable'),
+                         'this generation has no set_motors_enable')
+        unit = self.hh.mmu.mmu_unit(0)
+        gear_drives = [d for d in unit.drives if d.mmu_gear_stepper is not None]
+        self.assertTrue(gear_drives, 'boxturtle must be multigear')
+        for d in gear_drives:
+            d.mmu_gear_stepper.do_enable(True)
+        self.hh.mmu.disable_all_idle_gear_steppers()
+        for d in gear_drives:
+            el = se.lookup_enable(d.mmu_gear_stepper.stepper.get_name())
+            self.assertFalse(el.is_enabled,
+                             'gear stepper %s must be de-energized' % el.name)
+            self.assertEqual(el.transitions[-1][1], False)
+        self.assertEqual(self.hh.errors, [])
+
+    def test_manual_mode_steppers_off_toolhead_step_generators(self):
+        """
+        The on-printer "Internal error in stepcompress": the inherited
+        Kalico _handle_connect registered every MmuStepper as a toolhead
+        step generator, so toolhead step generation ran the stepper's time
+        cursor ahead of the manual trapq; the gate homing's drip move then
+        asked for steps at an earlier time and stepcompress blew up. Manual
+        mode must take the stepper off the toolhead's step generator list.
+        """
+        _assert_step_generator_tracking(self)
+
+    def test_gcode_axis_assignment_restores_step_generator(self):
+        """
+        The inverse of the stepcompress bug: a manual stepper assigned a
+        G-code axis (MMU_STEPPER ... GCODE_AXIS=A) is planned by the
+        toolhead, so on the pre-motion_queuing generation its step
+        generator must be registered again - exactly what Kalico's own
+        manual_stepper.command_with_gcode_axis does. Unregistered, a G1
+        move on axis A would queue and advance the software position
+        without any motor steps. The fake toolhead does not generate
+        physical steps, so only the registration list can catch this.
+        """
+        _assert_gcode_axis_step_generator_tracking(self)
+
+
+class TestKalicoBleedingEdgeV2(MotionTestCase):
+    """
+    Kalico bleeding-edge-v2: the pre-motion_queuing toolhead, but one that
+    predates unregister_step_generator - it has the step_generators list and
+    register_step_generator only. Taking a manual-mode stepper off the list at
+    klippy:connect crashed with "'ToolHead' object has no attribute
+    'unregister_step_generator'".
+    """
+    SESSION_KWARGS = {'kalico': True, 'unregister_step_generator': False}
+
+    def test_boot_without_unregister_step_generator(self):
+        toolhead = self.hh.printer.lookup_object('toolhead')
+        self.assertFalse(hasattr(toolhead, 'unregister_step_generator'),
+                         'this generation has no unregister_step_generator')
+        _assert_all_mmu_steppers_on_the_emulator(self)
+        self.assertEqual(self.hh.errors, [])
+
+    def test_manual_mode_steppers_off_toolhead_step_generators(self):
+        _assert_step_generator_tracking(self)
+
+
+class TestOldKlipper(MotionTestCase):
+    """
+    Old mainline Klipper generation: no motion_queuing module, and no Kalico
+    marker. Old mainline is not officially supported - this is the bonus case
+    that selection on the module's ABSENCE (not on the fork) makes possible.
+    The emulator must be picked without is_kalico() ever being True, and the
+    homing then takes the HomingMove-direct branch of do_homing_move - old
+    mainline's manual_home also predates probe_pos, so the signature
+    introspection routes it there too - on top of the emulator.
+    """
+    SESSION_KWARGS = {'old_klipper': True}
+
+    def test_boot_on_the_emulator_without_the_kalico_marker(self):
+        printer = self.hh.printer
+        self.assertFalse(printer.lookup_object('danger_options', False),
+                         'this session must not look like Kalico')
+        _assert_all_mmu_steppers_on_the_emulator(self)
+        self.assertEqual(self.hh.errors, [])
+
+    def test_load_and_park_on_old_klipper(self):
+        self.hh.place_filament(0)
+        self.hh.mmu.select_gate(0)
+        self.hh.mmu._load_gate()
+        self.assertEqual(self.hh.mmu.filament_pos, FILAMENT_POS_HOMED_GATE)
+        mmu = self.hh.mmu
+        mmu._park_from_gate(mmu._gate_profile())
+        gate_park = (self.fil.layout['mmu_shared_exit']
+                     + mmu.mmu_unit(0).p.gate_parking_distance)
+        self.assertAlmostEqual(self.fil.tip[0], gate_park, places=2,
+                               msg='the park move never reached the model')
+        self.assertFalse(self.hh.sensor('unit0:mmu_shared_exit').present)
+        self.assertEqual(self.hh.errors, [])
+
+    def test_manual_mode_steppers_off_toolhead_step_generators(self):
+        _assert_step_generator_tracking(self)
+
+    def test_gcode_axis_assignment_restores_step_generator(self):
+        _assert_gcode_axis_step_generator_tracking(self)
 
 
 if __name__ == '__main__':

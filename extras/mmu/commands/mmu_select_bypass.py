@@ -49,11 +49,13 @@ class MmuSelectBypassCommand(BaseCommand):
 
         if self.check_if_disabled(): return
         if self.check_if_loaded(): return
-        if self.check_if_not_calibrated(CALIBRATED_SELECTOR, mmu_unit=mmu.mmu_machine.unit_with_bypass): return
+        # Only an integrated bypass is a selector position
+        owner = mmu.mmu_machine.unit_with_bypass
+        if owner is not None and self.check_if_not_calibrated(CALIBRATED_SELECTOR, mmu_unit=owner): return
         mmu.fix_started_state()
 
         try:
             with mmu.wrap_sync_gear_to_extruder():
                 mmu.select_bypass()
         except MmuError as ee:
-            mmu.handle_mmu_error(str(ee))
+            mmu.handle_mmu_error(ee)

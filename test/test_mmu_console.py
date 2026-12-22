@@ -4,23 +4,27 @@
 # as the prompt, so the loop, the renderer, the meta-commands and the header are all
 # exercised without a TTY.
 #
-# The install-directory tests deliberately SYNTHESISE an install-shaped tree from the
+# The install-directory tests deliberately SYNTHESIZE an install-shaped tree from the
 # harness's own render rather than running ./install.sh. Running the installer needs
 # menuconfig (a curses TUI), and a headless `olddefconfig` config does not produce a
-# bootable machine - it leaves the gate-0 gear pins empty. Synthesising keeps the test
+# bootable machine - it leaves the gate-0 gear pins empty. Synthesizing keeps the test
 # deterministic and offline while still exercising the real loader.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
 import contextlib
+import gc
 import io
+import json
 import logging
 import os
 import shutil
+import socket
 import sys
 import tempfile
 import time
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest import mock
 
@@ -70,7 +74,7 @@ def no_tty():
 
     Console derives its interactive defaults from sys.stdout.isatty() (test/console.py:478)
     and _arm_tick re-checks stdout AND stdin at call time, so a test that pins the
-    NON-interactive behaviour has to say so rather than inherit it. Without this the
+    NON-interactive behavior has to say so rather than inherit it. Without this the
     affected tests pass under `make test | cat` - and under CI, and under an agent's piped
     shell - then fail for anyone running the same suite straight from a terminal, which is
     the one way it is most often run by hand.
@@ -418,6 +422,13 @@ class TestRenderer(unittest.TestCase):
 
     NEUTRAL = NEUTRAL_SGR
 
+    def test_error_is_red_without_its_mark_in_color(self):
+        for out in (console_mod.html_to_ansi('!! boom', color=True), console_mod.error_line('boom', True)):
+            self.assertNotIn('!!', out)
+            self.assertIn('\033[1;31m', out)
+        self.assertEqual(console_mod.html_to_ansi('!! boom', color=False), '!! boom')
+        self.assertEqual(console_mod.error_line('boom', False), '!! boom')
+
     def assert_no_line_leaks(self, rendered):
         check_no_line_leaks(self, rendered)
 
@@ -443,6 +454,12 @@ class TestRenderer(unittest.TestCase):
         out = console_mod.html_to_ansi('<span style="color:#FF69B4">no closing tag',
                                        color=True)
         self.assert_no_line_leaks(out)
+
+    def test_an_error_does_not_leak_red(self):
+        out = console_mod.html_to_ansi('!! preload failed\nGate marked as empty', color=True)
+        self.assert_no_line_leaks(out)
+        for line in out.split('\n'):
+            self.assertIn('31m', line, line)
 
     def test_bold_is_re_established_per_line_too(self):
         out = console_mod.html_to_ansi('<b>bold first\nbold second</b>', color=True)
@@ -503,8 +520,8 @@ class TestRenderer(unittest.TestCase):
         probe = ('FF69B4', '90EE90', '87CEEB')      # HH's pink, green and cyan
         for mode in ('truecolor', '256'):
             seqs = {console_mod.fg(*console_mod._hex_to_rgb(h), mode=mode) for h in probe}
-            self.assertEqual(len(seqs), 3, 'mode %s collapsed distinct colours' % mode)
-        # 16 colours genuinely cannot represent everything, but these three are different
+            self.assertEqual(len(seqs), 3, 'mode %s collapsed distinct colors' % mode)
+        # 16 colors genuinely cannot represent everything, but these three are different
         # hues and must not all land on the same slot (they used to all become white).
         seqs = {console_mod.fg(*console_mod._hex_to_rgb(h), mode='16') for h in probe}
         self.assertEqual(len(seqs), 3, '16-colour mode collapsed three distinct hues')
@@ -544,6 +561,19 @@ class TestBootupOutput(unittest.TestCase):
         console.boot()
         self.assertTrue(console.startup_output, 'no bootup output captured at all')
         self.assertTrue(console.hh.fired('mmu:bootup'), 'bootup never ran')
+
+    def test_a_gate_left_unknown_is_one_its_sensors_cannot_vouch_for(self):
+        console = console_mod.Console(console_mod.parse_args(
+            ['--no-log', '--plain', '--profile', 'boxturtle2_ercf', '--seed', '3']))
+        self.addCleanup(console.close)
+        console.boot()
+        from extras.mmu.mmu_constants import GATE_UNKNOWN
+        mmu = console.hh.mmu
+        unknown = [gate for gate in range(mmu.num_gates) if mmu.gate_maps.gate_status[gate] == GATE_UNKNOWN]
+        self.assertTrue(unknown, 'the seed left no gate unknown')
+        for gate in unknown:
+            self.assertIsNot(mmu.sensor_manager.check_gate_sensor('mmu_exit', gate), True,
+                             'gate %d is unknown with filament at its exit sensor' % gate)
 
     def test_the_welcome_message_reaches_the_banner(self):
         console = console_mod.Console(console_mod.parse_args(
@@ -617,6 +647,21 @@ class TestBootupOutput(unittest.TestCase):
         self.assertEqual(console.failures, 0)
         self.assertEqual(console.hh.errors, [])
 
+    def test_vivid_unload_by_eject_leaves_filament_at_its_park(self):
+        """An unload by MMU_EJECT must leave the filament where Happy Hare parked it."""
+        console = console_mod.Console(console_mod.parse_args(
+            ['--profile', 'ercf_vvd', '--no-log', '--plain']))
+        self.addCleanup(console.close)
+        console.boot()
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            console.run_command('T9')
+            console.run_command('MMU_EJECT')
+
+        self.assertEqual(console.hh.mmu.gate_status[10], 2)
+        self.assertTrue(console.hh.sensor('mmu_exit_10').present)
+        self.assertEqual(console.failures, 0)
+
     def test_preload_requires_explicit_filament_placement_after_eject(self):
         """Raw gcode must preserve the missing-filament failure; /place sets the scene."""
         console = console_mod.Console(console_mod.parse_args(
@@ -628,12 +673,12 @@ class TestBootupOutput(unittest.TestCase):
             console.run_command('MMU_EJECT')
             console.run_command('MMU_PRELOAD GATE=0')
 
-        self.assertIn("Couldn't pick up filament at gate", output.getvalue())
+        self.assertIn("Couldn't pick up filament at gate 0", output.getvalue())
         self.assertEqual(console.hh.mmu.gate_status[0], 0)
         self.assertFalse(console.hh.sensor('mmu_entry_0').present)
 
         with contextlib.redirect_stdout(io.StringIO()):
-            console.meta('/place 0')
+            console.meta('/place 0 -40')
             console.run_command('MMU_PRELOAD GATE=0')
 
         self.assertEqual(console.hh.mmu.gate_status[0], 1)
@@ -641,7 +686,30 @@ class TestBootupOutput(unittest.TestCase):
         self.assertTrue(console.hh.sensor('mmu_exit_0').present)
         self.assertFalse(console.hh.sensor('unit0:mmu_shared_exit').present)
 
-    def test_remove_clears_a_gate_path_without_turning_it_into_runout(self):
+    def test_bare_place_reports_its_usage(self):
+        console = console_mod.Console(console_mod.parse_args(
+            ['--profile', 'boxturtle', '--no-log', '--plain']))
+        self.addCleanup(console.close)
+        console.boot()
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            console.meta('/place')
+
+        self.assertIn('usage: /place GATE POS|out', output.getvalue())
+
+    def test_remove_is_seen_by_happy_hare(self):
+        console = console_mod.Console(console_mod.parse_args(
+            ['--profile', 'boxturtle', '--no-log', '--plain']))
+        self.addCleanup(console.close)
+        console.boot()
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            console.meta('/remove 0')
+
+        self.assertEqual(console.hh.mmu.gate_status[0], 0)
+        self.assertFalse(console.hh.sensor('mmu_entry_0').present)
+
+    def test_place_out_clears_a_gate_path_without_turning_it_into_runout(self):
         console = console_mod.Console(console_mod.parse_args(
             ['--profile', 'boxturtle', '--no-log', '--plain']))
         self.addCleanup(console.close)
@@ -649,7 +717,7 @@ class TestBootupOutput(unittest.TestCase):
 
         with contextlib.redirect_stdout(io.StringIO()):
             console.fil.exhaust(0, sync=False)
-            console.meta('/remove 0')
+            console.meta('/place 0 out')
 
         self.assertEqual(console.hh.mmu.gate_status[0], 1)
         self.assertFalse(console.hh.sensor('mmu_entry_0').present)
@@ -664,7 +732,7 @@ class TestBootupOutput(unittest.TestCase):
         console.boot()
 
         with contextlib.redirect_stdout(io.StringIO()) as output:
-            console.meta('/remove 0')
+            console.meta('/place 0 out')
             console.meta('/insert 0')
 
         self.assertIn('Preloading gate 0...', output.getvalue())
@@ -681,7 +749,7 @@ class TestBootupOutput(unittest.TestCase):
         console.hh.mmu.mmu_unit(1).p.gate_autoload = 0
 
         with contextlib.redirect_stdout(io.StringIO()) as output:
-            console.meta('/remove 1')
+            console.meta('/place 1 out')
             console.meta('/insert 1')
 
         self.assertNotIn('Preloading gate 1...', output.getvalue())
@@ -689,14 +757,27 @@ class TestBootupOutput(unittest.TestCase):
         self.assertFalse(console.hh.sensor('mmu_exit_1').present)
         self.assertEqual(console.fil.tip[1], console_mod.TIP_AT_GATE)
 
-    def test_insert_after_exhaust_refills_and_fires_vivid_entry_sensor(self):
+    def test_insert_at_a_used_up_spool_gives_it_a_new_weight(self):
+        console = console_mod.Console(console_mod.parse_args(
+            ['--profile', 'boxturtle', '--no-log', '--plain']))
+        self.addCleanup(console.close)
+        console.boot()
+        mmu = console.hh.mmu
+        self.assertEqual(mmu.gate_remaining_weight[1], 0)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            console.meta('/insert 1')
+
+        self.assertTrue(100 <= mmu.gate_remaining_weight[1] <= mmu.gate_initial_weight[1])
+
+    def test_insert_after_runout_refills_and_fires_vivid_entry_sensor(self):
         console = console_mod.Console(console_mod.parse_args(
             ['--profile', 'ercf_vvd', '--no-log', '--plain']))
         self.addCleanup(console.close)
         console.boot()
 
         with contextlib.redirect_stdout(io.StringIO()) as output:
-            console.meta('/exhaust 11')
+            console.meta('/runout 11')
             self.assertFalse(console.hh.sensor('mmu_entry_11').present)
             console.meta('/advance 0.51')  # Clear the entry sensor's event_delay window
             console.meta('/insert 11')
@@ -716,7 +797,17 @@ class TestBootupOutput(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             console.meta('/remove 0')
             console.meta('/sensor mmu_entry_0 disable')
-            console.meta('/reset')
+            output = io.StringIO()
+            with mock.patch.object(console, 'clear_log') as clear_log, contextlib.redirect_stdout(output):
+                console.meta('/reset')
+            expected = io.StringIO()
+            with contextlib.redirect_stdout(expected):
+                console.banner()
+            self.assertEqual(output.getvalue(), expected.getvalue())
+            self.assertTrue(console.startup_output)
+            self.assertIn('Happy Hare console', output.getvalue())
+            self.assertIn('/help for meta-commands', output.getvalue())
+            clear_log.assert_called_once_with()
 
         self.assertIsNot(console.hh, original_session)
         self.assertEqual(console.hh.mmu.gate_status[0], 1)
@@ -741,9 +832,9 @@ class TestBootupOutput(unittest.TestCase):
         the time the prompt appears, and that banner is the last thing on screen. boot() now
         seeds it (Session.seed_loaded_gates) exactly as a real printer's mmu_vars.cfg would.
 
-        The default profile is ercf_vvd, which is what makes this worth asserting: ERCF has no
-        per-gate switches and takes the persisted map, while ViViD re-derives its gates from
-        mmu_entry_9..12 at bootup. Seeding the map alone left ViViD's four reading EMPTY.
+        The default profile is ercf_vvd, which is what makes this worth asserting: both units
+        re-derive their gates from the mmu_entry switches at bootup. Seeding the map alone left
+        ViViD's four reading EMPTY.
         """
         console = console_mod.Console(console_mod.parse_args(['--no-log', '--plain']))
         self.addCleanup(console.close)
@@ -760,9 +851,12 @@ class TestBootupOutput(unittest.TestCase):
         self.assertEqual(console.hh.errors, [], 'seeding made bootup dirty')
 
     def test_no_preload_still_boots_an_unknown_machine(self):
-        """The seeding is tied to the preload, not to booting - --no-preload is a cold start."""
+        """
+        The seeding is tied to the preload, not to booting - --no-preload is a cold start.
+        Tradrack has no entry switches, so nothing can tell its gates' state at bootup.
+        """
         console = console_mod.Console(console_mod.parse_args(
-            ['--no-preload', '--no-log', '--plain']))
+            ['--profile', 'tradrack', '--no-preload', '--no-log', '--plain']))
         self.addCleanup(console.close)
         console.boot()
         self.assertIn('?', self._avail_row(console))
@@ -856,6 +950,17 @@ class TestPinnedHeader(unittest.TestCase):
         self.assertIsNotNone(region, 'no scroll region reserved during install')
         self.assertLess(out.index('\x1b[2J'), region.start(),
                         'region reserved before the screen was cleared')
+        self._capture(pin.restore)
+
+    def test_a_header_that_changes_height_leaves_the_cursor_at_the_bottom_of_the_log(self):
+        """The prompt is down there; sending the cursor to the top of the log writes over what is on screen."""
+        pin = self._pin()
+        self._capture(pin.install)
+        pin.console.header_lines = lambda: ['line one', 'line two', 'line three']
+        out = self._capture(lambda: self.assertTrue(pin.repaint()))
+        top, bottom, row = map(int, __import__('re').search(r'\x1b\[(\d+);(\d+)r\x1b8\x1b\[(\d+);1H', out).groups())
+        self.assertEqual(row, bottom)
+        self.assertFalse(self._capture(lambda: self.assertFalse(pin.repaint())).count('r\x1b8'))
         self._capture(pin.restore)
 
     def test_each_header_row_resets_before_erasing(self):
@@ -1128,8 +1233,8 @@ class TestLedSwatches(unittest.TestCase):
 
     A lit LED is a solid block rather than '##' because '##' was painted in the LED's own
     colour, and a white or grey LED (mmu_breathing_white_fast, mmu_sparkle, white_light for
-    an uncoloured gate) then looked exactly like ordinary text - which is what made a lit
-    row read as "some default-coloured thing I do not recognise".
+    an uncolored gate) then looked exactly like ordinary text - which is what made a lit
+    row read as "some default-coloured thing I do not recognize".
     """
 
     def swatches(self, data, per_gate, color=False, mode='auto'):
@@ -1449,7 +1554,7 @@ class TestLiveClock(unittest.TestCase):
     A signal and not a thread, and that is not a style choice: the reactor is greenlet-based
     and greenlets belong to the thread that created them, so pumping it from a worker dies
     with 'greenlet.error: Cannot switch to a different thread'. Everything here therefore
-    checks main-thread behaviour and the arm/disarm discipline that keeps a tick out of a
+    checks main-thread behavior and the arm/disarm discipline that keeps a tick out of a
     dispatch.
     """
 
@@ -1549,6 +1654,17 @@ class TestLiveClock(unittest.TestCase):
             console._tick()
         self.assertEqual(console.advance.call_args[0][0], console_mod.LIVE_MAX_CATCHUP)
 
+    def test_a_command_run_for_the_web_ui_is_not_counted_again_by_the_tick(self):
+        console = self._console(['--live'])
+        console.advance = mock.Mock()
+        wall = [499.125]
+        console._service_bridge = lambda: wall.__setitem__(0, wall[0] + 7.0)    # a paced MMU_LOAD
+        with mock.patch.object(console_mod.time, 'monotonic', side_effect=lambda: wall[0]):
+            console._last_tick = 499.0
+            console._tick()
+        self.assertAlmostEqual(console.advance.call_args[0][0], 0.125, places=3)
+        self.assertAlmostEqual(console._last_tick, 506.125, places=3)
+
     def test_a_failing_tick_stops_the_clock_instead_of_repeating(self):
         console = self._console(['--live'])
         console.advance = mock.Mock(side_effect=RuntimeError('reactor went bang'))
@@ -1638,6 +1754,12 @@ class TestProfilePicker(unittest.TestCase):
         answers = iter(answers)
         return console_mod.choose_startup_profile(
             self.profiles(), input_fn=lambda _prompt: next(answers))
+
+    def test_descriptions_fit_the_picker(self):
+        for profile in profiles.CONSOLE_PROFILES:
+            shown = profile.description + (' (default)' if profile.name == console_mod.DEFAULT_PROFILE else '')
+            with self.subTest(profile=profile.name):
+                self.assertLessEqual(len(shown), profiles.MAX_DESCRIPTION)
 
     def test_enter_chooses_the_default(self):
         with contextlib.redirect_stdout(io.StringIO()):
@@ -1762,7 +1884,7 @@ class TestConsoleScript(unittest.TestCase):
     multi-unit ERCF+ViViD: it has no per-gate entry sensors on unit0, and MMU_HOME there
     requires a UNIT. The default profile gets its own coverage below instead.
 
-    ALSO PINNED TO --pace 0, now purely because unpaced is faster. It used to be a finding:
+    ALSO PINNED TO --no-sim-time, now purely because unpaced is faster. It used to be a finding:
     BoxTurtle and EMU are the two shipped profiles with per-gate entry sensors AND
     gate_autoload, and paced they PRELOADED TWICE:
 
@@ -1782,7 +1904,7 @@ class TestConsoleScript(unittest.TestCase):
     Fixed in __MMU_SENSOR_INSERT: an entry insert only means "the user pushed filament in"
     when mmu.action is ACTION_IDLE. During a preload, load or scan the MMU is driving filament
     across that sensor itself, so the event is logged and ignored. Both symptoms are gone
-    under --pace 0.5; the pin stays for speed.
+    with simulated time on; the pin stays for speed.
     """
 
     PROFILE = 'boxturtle'
@@ -1796,17 +1918,17 @@ class TestConsoleScript(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             # --profile first so a caller can still override it in extra_args (argparse keeps
             # the last occurrence)
-            # --pace 0: this class is about console MECHANICS on boxturtle, and boxturtle is
+            # --no-sim-time: this class is about console MECHANICS on boxturtle, and boxturtle is
             # one of the two shipped profiles where a PACED load raises a spurious insert event
             # mid-operation (see the note on TestConsoleScript). Unpaced is also faster.
-            rc = console_mod.main(['--profile', self.PROFILE, '--plain', '--pace', '0',
+            rc = console_mod.main(['--profile', self.PROFILE, '--plain', '--no-sim-time',
                                    '--script', path] + list(extra_args))
         return rc, buf.getvalue()
 
     def _make_console(self, argv):
         """A booted Console on THIS class's profile, closed on teardown."""
         console = console_mod.Console(
-            console_mod.parse_args(['--profile', self.PROFILE, '--pace', '0'] + list(argv)))
+            console_mod.parse_args(['--profile', self.PROFILE, '--no-sim-time'] + list(argv)))
         self.addCleanup(console.close)
         console.boot()
         return console
@@ -1866,12 +1988,13 @@ class TestConsoleScript(unittest.TestCase):
         self.assertIn('Happy Hare', out)             # the next command still ran
         self.assertEqual(rc, 1, 'a session that reported !! should exit non-zero')
 
-    def test_a_bare_T_command_explains_that_macro_bodies_do_not_run(self):
-        """T1 is registered, so it is not 'unknown' - it just silently does nothing."""
+    def test_a_bare_T_command_runs_the_shipped_toolchange_macro(self):
         rc, out = self._run(['T1'], ['--header', 'off'])
         self.assertEqual(rc, 0, out)
-        self.assertIn('does not run macro bodies', out)
-        self.assertIn('MMU_CHANGE_TOOL TOOL=1', out)
+        self.assertIn('Tool T1 enabled', out)
+        self.assertIn('Load of', out)
+        self.assertNotIn('does not run macro bodies', out)
+        self.assertNotIn('!!', out)
 
     def test_mmu_cold_pull_runs_its_macro_body(self):
         rc, out = self._run(
@@ -1903,7 +2026,7 @@ class TestConsoleScript(unittest.TestCase):
 
     def test_mmu_help_only_marks_actual_gcode_macros(self):
         rc, out = self._run(
-            ['MMU_HELP'],
+            ['MMU_HELP ALL=1 INTERNAL=1'],
             ['--header', 'off', '--profile', 'nfc_per_gate'])
         self.assertEqual(rc, 0, out[-2000:])
         self.assertIn('MMU_RFID_INIT', out)
@@ -1911,6 +2034,19 @@ class TestConsoleScript(unittest.TestCase):
         self.assertIn('MMU_RFID_READ', out)
         self.assertNotIn('MMU_RFID_READ²', out)
         self.assertIn('MMU_COLD_PULL²', out)
+
+    def test_mmu_help_keeps_directly_registered_commands_internal(self):
+        args = ['--header', 'off', '--profile', 'nfc_per_gate']
+        rc, out = self._run(['MMU_HELP'], args)
+        self.assertEqual(rc, 0, out[-2000:])
+        self.assertNotIn('MMU_RFID_INIT', out)
+        self.assertNotIn('MMU_STEPPER_STATUS', out)
+        self.assertIn('MMU_DUMP_VARS²', out)
+
+        rc, out = self._run(['MMU_HELP INTERNAL=1'], args)
+        self.assertEqual(rc, 0, out[-2000:])
+        self.assertIn('MMU_RFID_INIT', out)
+        self.assertIn('MMU_STEPPER_STATUS', out)
 
     def test_vars_reports_both_status_objects(self):
         rc, out = self._run(['/vars'], ['--header', 'off'])
@@ -2101,16 +2237,204 @@ class TestConsoleScript(unittest.TestCase):
         self.assertNotIn('━', console.rule(), 'the light rule should not be heavy')
         self.assertIn('─', console.rule())
 
+    def test_print_meta_command_makes_an_error_pause_instead_of_fail(self):
+        console = self._make_console(['--no-log', '--header', 'off'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            console.meta('/print start')
+            self.assertTrue(console.hh.mmu.is_printing())
+            console.run_command('MMU_PAUSE MSG="Gate 1 jammed"')
+            self.assertTrue(console.hh.mmu.is_mmu_paused())
+            console.meta('/print end')
+        self.assertFalse(console.hh.mmu.is_printing())
+
+    def test_serve_starts_the_web_ui_api_and_close_stops_it(self):
+        console = self._make_console(['--no-log', '--header', 'off', '--serve', '0'])
+        self.assertIsNotNone(console.bridge)
+        port = console.bridge.port
+        self.assertGreater(port, 0)
+        # The pause dialog is a real macro body here, and its host commands go to the UI
+        with contextlib.redirect_stdout(io.StringIO()):
+            console.meta('/print start')
+            console.run_command('MMU_PAUSE MSG="Gate 1 jammed"')
+        sent = [e['message'] for e in console.bridge.gcode_store]
+        self.assertIn('// action:prompt_show', sent)
+        self.assertFalse([l for l in console.sink if l.startswith('action:prompt_')])
+        console.close()
+        with self.assertRaises(OSError):
+            socket.create_connection(('127.0.0.1', port), timeout=1)
+
+    def test_the_web_api_is_off_without_a_terminal_and_never_in_scripts(self):
+        # Tests and pipes must not fight over a port, so it only defaults on at a terminal
+        console = self._make_console(['--no-log', '--header', 'off'])
+        self.assertIsNone(console.bridge)
+        self.assertEqual(console.web_api_lines(), [])
+
+    def test_no_serve_beats_serve_and_accepts_both_spellings(self):
+        for flag in ('--no-serve', '--no_serve'):
+            console = self._make_console(['--no-log', '--header', 'off', '--serve', '0', flag])
+            self.assertIsNone(console.bridge, flag)
+
+    def test_the_banner_says_where_to_point_mainsail(self):
+        console = self._make_console(['--no-log', '--header', 'off', '--serve', '0'])
+        port = console.bridge.port
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            console.banner()
+            console.meta('/web')
+        out = buf.getvalue()
+        self.assertIn('host 127.0.0.1  port %d' % port, out)
+        self.assertIn('--no-serve', out)
+        self.assertIn('VUE_APP_PORT=%d' % port, out)
+        self.assertIn('http://127.0.0.1:%d/sim/console/' % port, out)
+
+    def test_web_command_is_printed_to_terminal_and_executed(self):
+        console = self._make_console(['--no-log', '--no-serve', '--header', 'off'])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), mock.patch.object(console, 'run_command') as run:
+            console._run_for_bridge('MMU_STATUS\n\nMMU_HELP')
+        self.assertIn('MMU_STATUS', output.getvalue())
+        self.assertIn('MMU_HELP', output.getvalue())
+        self.assertEqual([call.args[0] for call in run.call_args_list], ['MMU_STATUS', 'MMU_HELP'])
+
+    def test_command_parse_errors_are_forwarded_to_web_console(self):
+        console = self._make_console(['--no-log', '--header', 'off', '--serve', '0'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            console._run_for_bridge('MMU_TEST_MOVE MOVE=banana')
+        self.assertTrue(any(e['message'].startswith('!!') and 'banana' in e['message'] for e in console.bridge.gcode_store))
+
+    def test_unknown_command_is_reported_to_web_console(self):
+        console = self._make_console(['--no-log', '--header', 'off', '--serve', '0'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            console._run_for_bridge('mmu_sensor')
+        messages = [e['message'] for e in console.bridge.gcode_store]
+        self.assertEqual(messages.count('Unknown command:"MMU_SENSOR"'), 1)
+
+    def test_serve_host_is_forwarded_and_advertised(self):
+        console = self._make_console(['--no-log', '--header', 'off', '--serve-host', '192.168.0.157'])
+        with mock.patch('test.console.WebUiBridge') as bridge_type:
+            bridge = bridge_type.return_value.start.return_value
+            bridge.host, bridge.port = '192.168.0.157', 7125
+            console._start_bridge(7125)
+            self.assertEqual(bridge_type.call_args.kwargs['host'], '192.168.0.157')
+            self.assertIn('http://192.168.0.157:7125/sim/console/', console.web_api_lines()[1])
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                console._meta_web([])
+            self.assertIn('VUE_APP_HOSTNAME=192.168.0.157', out.getvalue())
+        console.bridge = None
+
+    def test_default_web_port_is_7125(self):
+        from test.console import API_PORT, parse_args
+        self.assertEqual(parse_args([]).serve_host, '127.0.0.1')
+        self.assertEqual(API_PORT, 7125)
+        self.assertEqual(parse_args(['--serve']).serve, 7125)
+        self.assertEqual(parse_args(['--serve', '8771']).serve, 8771)
+
+    def test_a_resize_during_a_repaint_is_painted_afterwards_not_inside_it(self):
+        from test.console import PinnedHeader
+        console = self._make_console(['--no-log', '--header', 'machine'])
+        header = PinnedHeader(console)
+        header.active = True
+
+        class Out:
+            busy, resizes, flushes = False, 1, 0
+            def write(self, text):
+                pass
+            def flush(self):
+                if self.busy:
+                    raise RuntimeError('reentrant call inside stdout')
+                self.busy, self.flushes = True, self.flushes + 1
+                try:
+                    if self.resizes:
+                        self.resizes -= 1
+                        header._on_resize()         # the next SIGWINCH lands mid-flush
+                finally:
+                    self.busy = False
+
+        out = Out()
+        with mock.patch('test.console.raw_stdout', return_value=out):
+            header._on_resize()
+        self.assertGreaterEqual(out.flushes, 3)     # the interrupted paint finished, then one more ran
+
+    def test_a_resize_repaints_the_log_and_the_prompt_as_well_as_the_header(self):
+        from test.console import PinnedHeader
+        console = self._make_console(['--no-log', '--header', 'machine'])
+        console.pinned = header = PinnedHeader(console)
+        header.active, console._at_prompt = True, True
+        out = io.StringIO()
+        with mock.patch('test.console.raw_stdout', return_value=out), mock.patch.object(sys.stdout, 'isatty', return_value=True), \
+                mock.patch.object(console, 'redraw') as redraw:
+            header._on_resize()
+        redraw.assert_called_once_with()
+        self.assertTrue(out.getvalue().endswith(console.prompt()))
+
+    def test_gate_status_wraps_to_the_terminal_so_the_leds_keep_their_own_row(self):
+        import os, re, shutil
+        console = self._make_console(['--no-log', '--header', 'gates,leds'])
+        with mock.patch.object(shutil, 'get_terminal_size', return_value=os.terminal_size((40, 24))):
+            lines = console._hdr_gates(console._status())
+        self.assertGreater(len(lines), 1)
+        for line in lines:
+            self.assertLessEqual(len(re.sub(r'\x1b\[[0-9;]*m', '', line)), 40, line)
+
+    def test_a_taken_default_port_moves_to_a_free_one_and_says_so(self):
+        taken = socket.socket()
+        self.addCleanup(taken.close)
+        taken.bind(('127.0.0.1', 0))
+        taken.listen(1)
+        port = taken.getsockname()[1]
+        console = self._make_console(['--no-log', '--header', 'off'])
+        self.addCleanup(console.close)
+        console._start_bridge(port)
+        self.assertNotIn(console.bridge.port, (port, 0))
+        lines = console.web_api_lines()
+        self.assertIn('Warning: port %d is in use' % port, lines[0])
+        self.assertIn('http://127.0.0.1:%d/sim/console/' % console.bridge.port, '\n'.join(lines))
+
+    def test_a_taken_named_port_warns_without_stopping_console_or_trying_another(self):
+        taken = socket.socket()
+        self.addCleanup(taken.close)
+        taken.bind(('127.0.0.1', 0))
+        taken.listen(1)
+        port = taken.getsockname()[1]
+        console = self._make_console(['--no-log', '--header', 'off'])
+        console._start_bridge(port, explicit=True)
+        self.assertIsNone(console.bridge)
+        self.assertIn('Web API not started: port %d' % port, console.web_api_lines()[0])
+        self.assertIn('Console remains available', console.web_api_lines()[0])
+
+    def test_help_shows_how_to_choose_the_port_and_address(self):
+        from test.console import parse_args
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            parse_args(['--help'])
+        self.assertIn("make console ARGS='--profile boxturtle2_ercf --serve 7131 --serve-host 0.0.0.0'", out.getvalue())
+
     def test_meta_commands_do_not_crash(self):
-        rc, out = self._run(['/help', '/filament', '/exhaust 0', '/trace 2', '/heat 240',
+        rc, out = self._run(['/help', '/help tag', '/filament', '/runout 0',
                              '/sensor mmu_entry_1 off', '/sensor mmu_exit_0 disable',
                              '/vars', '/clear', '/redraw', '/log 3', '/errors', '/scroll',
                              '/scroll 5', '/s', '/timestamp', '/timestamp off',
                              '/live on', '/live off', '/advance 600', '/badmeta'],
                             ['--header', 'off'])
         self.assertEqual(rc, 0, out[-2000:])
-        self.assertIn('Meta-commands', out)
+        self.assertIn('Screen and session', out)
         self.assertIn('unknown meta-command', out)
+
+    def test_help_lists_every_meta_command(self):
+        """
+        /help IS the discovery surface - a command missing from it does not exist as far
+        as anyone is concerned, and nothing else would catch that.
+        """
+        listed = {usage.split()[0].lstrip('/')
+                  for usage, _, _ in console_mod.Console._help_entries()}
+        implemented = ({name[len('_meta_'):] for name in dir(console_mod.Console)
+                        if name.startswith('_meta_')}
+                       | set(console_mod.Console.META_ALIASES))
+        # An alias need not be advertised; a command must be
+        self.assertEqual(implemented - listed - set(console_mod.Console.META_ALIASES),
+                         set(), 'meta-command missing from /help')
+        self.assertEqual(listed - implemented, set(), '/help lists a command that is gone')
 
     def test_an_install_directory_works_as_a_profile(self):
         root = tempfile.mkdtemp(prefix='hh-consoledir-')
@@ -2119,6 +2443,28 @@ class TestConsoleScript(unittest.TestCase):
         rc, out = self._run(['MMU_STATUS'], ['--profile', root, '--header', 'off'])
         self.assertEqual(rc, 0, out[-2000:])
         self.assertIn('Happy Hare', out)
+
+
+class TestClosedConsoleIsFreed(unittest.TestCase):
+    """A closed console must not keep its printer alive - TestTheDefaultProfile boots one per test"""
+
+    def boot_and_close(self):
+        console = console_mod.Console(
+            console_mod.parse_args(['--plain', '--no-log', '--header', 'off']))
+        try:
+            console.boot()
+            for command in ('MMU_SELECT GATE=%d' % (console.hh.mmu.num_gates - 1), 'MMU_LOAD', 'MMU_UNLOAD'):
+                console._dispatch(command)
+            return weakref.ref(console.hh.printer)
+        finally:
+            console.close()
+
+    def test_printer_is_freed(self):
+        first = self.boot_and_close()
+        # NFC readers are registered by name, so only the latest printer may stay reachable
+        self.boot_and_close()
+        gc.collect()
+        self.assertIsNone(first())
 
 
 class TestTheDefaultProfile(unittest.TestCase):
@@ -2239,8 +2585,35 @@ class TestTheDefaultProfile(unittest.TestCase):
         self.assertIn('|%s?%s|' % (square, square), avail)
         self.assertIn('|\\%s/|' % triangle, selct)
 
-        gate_row = mmu.gate_maps.gate_map_to_string().splitlines()[gate + 1]
+        gate_row = mmu.gate_maps.gate_map_to_string().splitlines()[gate + 2]
         self.assertIn('(%s?%s)' % (square, square), gate_row)
+
+    def test_gate_without_color_renders_the_webui_grey(self):
+        from extras.mmu.mmu_constants import UNKNOWN_FILAMENT_COLOR, UI_SOLID_SQUARE
+
+        mmu = self.console.hh.mmu
+        gate = mmu.gate_selected
+        mmu.gate_color[gate] = ''
+        grey = '{{%s}}' % UNKNOWN_FILAMENT_COLOR.lstrip('#').lower()
+        square = '%s%s{{}}' % (grey, UI_SOLID_SQUARE)
+
+        gate_row = mmu.gate_maps.gate_map_to_string().splitlines()[gate + 2]
+        self.assertIn('(%s' % square, gate_row)
+        self.assertIn(grey, mmu.get_filament_position_string())
+
+    def test_residual_of_unknown_color_is_stored_empty_and_renders_the_webui_grey(self):
+        from extras.mmu.mmu_constants import UNKNOWN_FILAMENT_COLOR, VARS_MMU_FILAMENT_REMAINING_COLOR
+
+        mmu = self.console.hh.mmu
+        mmu.gate_color[mmu.gate_selected] = 'ff0000'
+        wrapper = mmu.mmu_unit().extruder_wrapper
+        wrapper.set_filament_cut_fragment(5.)
+        self.assertEqual(wrapper.filament_remaining_color, '')
+        # The legacy saved variable keeps the grey for UIs that do not yet read empty as unknown
+        saved = wrapper.var_manager.get
+        self.assertEqual(saved(VARS_MMU_FILAMENT_REMAINING_COLOR, None, wrapper.name), '')
+        self.assertEqual(saved(VARS_MMU_FILAMENT_REMAINING_COLOR, None), UNKNOWN_FILAMENT_COLOR)
+        self.assertIn('{{%s}}' % UNKNOWN_FILAMENT_COLOR.lstrip('#').lower(), mmu.get_filament_position_string())
 
     def test_the_homing_chatter_stays_out_of_the_banner(self):
         """
@@ -2263,6 +2636,37 @@ class TestTheDefaultProfile(unittest.TestCase):
         self.assertIn('Ready', joined, 'precondition: this is the bootup output')
         self.assertNotIn('Unknown', joined)
 
+    def test_an_interactive_start_picks_its_own_seed_and_a_script_or_given_seed_does_not(self):
+        parse = console_mod.parse_args
+        self.assertGreater(console_mod.startup_seed(parse(['--no-log'])), 0)
+        self.assertIsNone(console_mod.startup_seed(parse(['--no-log', '--script', 'x'])))
+        self.assertEqual(console_mod.startup_seed(parse(['--no-log', '--seed', '7'])), 7)
+
+    def test_preloads_park_behind_the_encoder_on_a_machine_with_two_encoders(self):
+        console = console_mod.Console(console_mod.parse_args(
+            ['--profile', 'ercf_quattrobox', '--no-serve', '--no-moonraker', '--no-log', '--plain']))
+        self.addCleanup(console.close)
+        console.boot()
+        self.assertLess(max(console.fil.tip[:8]), console.fil.layout['mmu_encoder'])
+        self.assertFalse(console.hh.sensors()['unit0:mmu_shared_exit'].runout_helper.filament_present)
+
+    def test_a_seeded_start_leaves_the_spent_spool_empty_and_bootup_corrects_what_its_sensors_can(self):
+        from test.hh.filament import TIP_ABSENT
+        console = console_mod.Console(console_mod.parse_args(
+            ['--profile', 'boxturtle', '--seed', '5', '--no-serve', '--no-log', '--plain']))
+        self.addCleanup(console.close)
+        console.boot()
+        mmu = console.hh.mmu
+        self.assertEqual(mmu.gate_remaining_weight[1], 0)
+        self.assertEqual(mmu.gate_status[1], 0)
+        self.assertEqual(console.fil.tip[1], TIP_ABSENT)
+        # Every BoxTurtle gate has an exit sensor, so bootup resolves the gates seeded unknown
+        self.assertIn(console._weathered_gate_status().count(-1), (1, 2))
+        self.assertEqual(list(mmu.gate_status).count(-1), 0)
+        table = next(m for m in console.startup_output if 'Avail: ' in m)
+        self.assertIn(' - ', table.split('Avail: ')[1].split('\n')[0].replace('\xa0', ' '))
+        self.assertEqual(self.console.hh.mmu.gate_status.count(1), self.console.hh.mmu.num_gates)  # No seed: untouched
+
     def test_priming_is_reproducible_and_varied(self):
         """
         Seeded on purpose: the point is data that LOOKS real, not data that changes every run.
@@ -2273,6 +2677,17 @@ class TestTheDefaultProfile(unittest.TestCase):
         self.assertEqual(first, second, 'same seed produced different data')
         self.assertGreater(len({(a['vendor'], a['material']) for a in first.values()}), 1,
                            'every gate got the same filament')
+        mmu = self.console.hh.mmu
+        self.assertEqual(mmu.gate_initial_weight[:-1], [1000] * (mmu.num_gates - 1))
+        self.assertEqual(mmu.gate_remaining_weight[1], 0)
+        self.assertEqual(mmu.gate_remaining_weight[6], 2)
+        self.assertEqual(mmu.gate_remaining_weight[-1], -1)
+        self.assertEqual(mmu.gate_initial_weight[-1], -1)
+        weights = list(mmu.gate_remaining_weight)
+        occupancy = list(mmu.gate_status)
+        self.console.hh.prime_gate_map(seed=7)
+        self.assertEqual(mmu.gate_remaining_weight, weights)
+        self.assertEqual(mmu.gate_status, occupancy)
 
     def test_pacing_makes_an_operation_take_virtual_time(self):
         """
@@ -2282,7 +2697,7 @@ class TestTheDefaultProfile(unittest.TestCase):
         """
         hh = self.console.hh
         self.assertEqual(hh.pacing_wall, 0., 'the suite must never sleep')
-        hh.set_pacing(0.)                           # the console default is 0.5; measure from 0
+        hh.set_pacing(0.)                           # the console default is 1; measure from 0
         gate = hh.mmu.num_gates - 1
         self.console._dispatch('MMU_SELECT GATE=%d' % gate)
 
@@ -2311,10 +2726,40 @@ class TestTheDefaultProfile(unittest.TestCase):
         self.assertNotIn(0, hh.mmu.gate_maps.gate_status, 'a gate went EMPTY during a paced run')
         self.assertEqual(hh.errors, [])
 
+    def test_a_paced_move_holds_real_time_for_as_long_as_it_takes(self):
+        """
+        The work done between a move's slices (status pushes, the repaint) is part of the time
+        the move takes. Sleeping each slice's full share on top of it ran the simulator slower
+        than the machine: a quarter of a second of travel took 0.28s.
+        """
+        import sys
+        hh = self.console.hh
+        mq = hh.printer.lookup_object('motion_queuing')
+        module = sys.modules[type(mq).__module__]
+
+        class Clock:
+            now = 100.
+            def monotonic(self):
+                return self.now
+            def sleep(self, seconds):
+                self.now += seconds
+        clock = Clock()
+        self.addCleanup(setattr, module, 'time', module.time)
+        module.time = clock
+        observer = getattr(hh.printer, 'harness_pace_observer', None)
+        self.addCleanup(setattr, hh.printer, 'harness_pace_observer', observer)
+        hh.printer.harness_pace_observer = lambda: clock.sleep(0.02)   # work that takes time
+        self.addCleanup(hh.set_pacing, 0., wall=0.)
+        hh.set_pacing(1., wall=1.)
+
+        for _ in mq.pace_move(1., 2.):
+            pass
+        self.assertAlmostEqual(clock.now - 100., 1., delta=0.03)
+
     def test_output_is_stamped_when_happy_hare_said_it(self):
         """
         _drain() runs AFTER a command returns, so stamping there gave every line of an
-        operation the same reading - the clock as it stood at the END. Under /pace a load
+        operation the same reading - the clock as it stood at the END. Under /realtime a load
         reported eight identical stamps while the clock had moved 11 seconds, which hid the
         very progression /timestamp exists to show.
         """
@@ -2368,24 +2813,49 @@ class TestTheDefaultProfile(unittest.TestCase):
         self.assertEqual(self.console.sink, [])
         self.assertEqual(self.console.sink_stamp, [])
 
-    def test_the_header_reports_pacing_only_when_it_is_on(self):
+    def test_the_header_reports_how_fast_moves_are_shown(self):
         """
-        Next to the clock, because that is the field it explains: with pacing on, t= moves
-        during an operation. Absent at 0 - the default means "instant", which is the absence
-        of a mode rather than a mode, and a permanent realtime=0% would be noise.
+        Next to the clock, because that is the field it explains: t= moves by a move's whole
+        duration however fast it is shown. Absent where moves take no simulated time.
         """
-        hh = self.console.hh
-        self.console.args.header = ['machine']
-        self.addCleanup(hh.set_pacing, hh.pacing)
+        console, hh = self.console, self.console.hh
+        console.args.header = ['machine']
+        self.addCleanup(console._set_realtime, console.args.realtime)
 
+        for factor, shown in ((1., 'realtime=x1'), (0.1, 'realtime=x10'), (0., 'realtime=instant')):
+            console._set_realtime(factor)
+            self.assertIn(shown, '\n'.join(console.header_lines()))
         hh.set_pacing(0.)
-        self.assertNotIn('realtime', '\n'.join(self.console.header_lines()))
-        hh.set_pacing(0.5)
-        self.assertIn('realtime=50%', '\n'.join(self.console.header_lines()))
-        hh.set_pacing(1.)
-        self.assertIn('realtime=100%', '\n'.join(self.console.header_lines()))
-        hh.set_pacing(0.)
-        self.assertNotIn('realtime', '\n'.join(self.console.header_lines()))
+        self.assertNotIn('realtime', '\n'.join(console.header_lines()))
+
+    def test_realtime_scales_the_wait_and_not_the_simulated_time(self):
+        """A 10s move is 10s on the simulator's clock at any speed; only the real wait changes."""
+        console, hh = self.console, self.console.hh
+        mq = hh.printer.lookup_object('motion_queuing')
+        module = sys.modules[type(mq).__module__]
+
+        class Clock:
+            now = slept = 0.
+            def monotonic(self):
+                return self.now
+            def sleep(self, seconds):
+                self.now += seconds
+                self.slept += seconds
+        self.addCleanup(console._apply_realtime)            # Last, once the rest is as it was
+        self.addCleanup(setattr, module, 'time', module.time)
+        self.addCleanup(setattr, console.args, 'wall', console.args.wall)
+        self.addCleanup(setattr, console.args, 'realtime', console.args.realtime)
+        console.args.wall = True
+
+        for factor, waited, slices in ((1., 10., 200), (0.1, 1., 20), (0., 0., 1)):
+            module.time = clock = Clock()
+            mq.pace_deadline = None
+            console._set_realtime(factor)
+            before = hh.reactor.monotonic()
+            steps = list(mq.pace_move(10., 5.))
+            self.assertAlmostEqual(hh.reactor.monotonic() - before, 10.)
+            self.assertAlmostEqual(clock.slept, waited)
+            self.assertEqual(len(steps), slices)
 
     def test_a_paced_preload_still_marks_the_gate_available(self):
         """
@@ -2424,7 +2894,10 @@ class TestTheDefaultProfile(unittest.TestCase):
 
         self.assertGreater(len(seen), 50, 'a whole load produced only a handful of updates')
         self.assertGreater(len(set(seen)), 50, 'the filament did not move between updates')
-        self.assertEqual(seen, sorted(seen), 'a load should only ever feed filament forwards')
+        # The load ends retracted to reduce ooze, and that toolhead move is walked too
+        fed = seen[:seen.index(max(seen)) + 1]
+        self.assertEqual(fed, sorted(fed), 'a load should only feed filament forwards until its final retraction')
+        self.assertLess(max(seen) - seen[-1], 5.)
 
     def test_gate9_compression_rises_only_during_forced_extruder_home(self):
         """ViViD's buffer must stay uncompressed throughout its Bowden move."""
@@ -2477,10 +2950,15 @@ class TestTheDefaultProfile(unittest.TestCase):
         self.assertEqual(hh.errors, [])
 
     def test_pacing_does_not_change_where_the_filament_ends_up(self):
-        """Slicing a move must be exact - the totals cannot drift from the unpaced answer."""
+        """
+        Slicing a move must be exact - the totals cannot drift from the unpaced answer.
+        Both loads follow an unload, so a tip cut's fragment shortens them alike.
+        """
         hh = self.console.hh
         gate = hh.mmu.num_gates - 1
         self.console._dispatch('MMU_SELECT GATE=%d' % gate)
+        self.console._dispatch('MMU_LOAD')
+        self.console._dispatch('MMU_UNLOAD')
         self.console._dispatch('MMU_LOAD')
         unpaced = round(self.console.fil.tip[gate], 4)
         self.console._dispatch('MMU_UNLOAD')
@@ -2598,6 +3076,9 @@ class TestTheDefaultProfile(unittest.TestCase):
         with_encoder = [u for u in units if u.has_encoder()]
         if not with_encoder:
             self.skipTest('the default profile has no encoder to mis-report')
+        self.console._dispatch('MMU_SELECT GATE=%d' % with_encoder[0].first_gate)
+        self.console._dispatch('MMU_TEST_MOVE MOVE=50')
+        self.console._dispatch('MMU_TEST_MOVE MOVE=-50')
         expected = with_encoder[0].encoder.get_distance()
         self.assertNotEqual(expected, 0., 'nothing to distinguish a wrong reading from')
         # Select a gate on a DIFFERENT unit - the case that used to zero the reading
@@ -2620,5 +3101,753 @@ class TestTheDefaultProfile(unittest.TestCase):
             self.assertAlmostEqual(axis.carriage, axis.travel_min, places=3)
 
 
+class TestTd1Simulation(unittest.TestCase):
+    """
+    /td1 - holding filament in front of a virtual TD-1 scanner.
+
+    Two topologies, because they fail differently. The DEFAULT profile carries an
+    off-path ("off-bowden") scanner on unit0, so the bench gesture - present, then
+    preload - is reachable from `make console` with no arguments at all; `td1_shared`
+    puts one in the bowden, where a measurement is produced by a load rather than by
+    hand.
+
+    The scanner is modelled as a lens, not as an event: it re-measures whatever is in
+    front of it on every poll. That is what the device does, and getting it wrong is
+    silent - a frozen scan_time leaves an in-path capture reporting "filament found
+    but not measured", which looks like a Happy Hare bug rather than a harness one.
+    """
+
+    def _console(self, *argv):
+        console = console_mod.Console(console_mod.parse_args(
+            ['--plain', '--no-log', '--header', 'off', '--no-sim-time'] + list(argv)))
+        self.addCleanup(console.close)
+        console.boot()
+        return console
+
+    @staticmethod
+    def _meta(console, line):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            console.meta(line)
+        return out.getvalue()
+
+    @staticmethod
+    def _preload(console, gate):
+        with contextlib.redirect_stdout(io.StringIO()):
+            console.meta('/place %d -40' % gate)
+            console.run_command('MMU_PRELOAD GATE=%d' % gate)
+
+    # -- off-path, on the default profile ----------------------------------
+    def test_presenting_filament_stages_it_for_the_next_gate_preloaded(self):
+        console = self._console()
+        mmu = console.hh.mmu
+        self.assertIsNotNone(mmu.mmu_unit(0).td1_manager.shared_device,
+                             'the default profile lost its off-path TD-1')
+
+        self.assertIn('staged', self._meta(console, '/td1 4.2 ff8800'))
+        self.assertIsNotNone(mmu.pending_measurement)
+
+        self._preload(console, 3)
+        self.assertEqual(mmu.gate_td[3], 4.2)
+        self.assertEqual(mmu.gate_td1_color[3], 'ff8800')
+        self.assertEqual(console.hh.errors, [])
+
+    def test_the_outcome_line_only_appears_when_happy_hare_is_silent(self):
+        """
+        A measurement Happy Hare accepts is announced by Happy Hare, so echoing the
+        device outcome beside it says the same thing twice. The line earns its place
+        only where nothing else reports - a dedupe, a fault, a disconnect.
+        """
+        console = self._console()
+        accepted = self._meta(console, '/td1 4.2 ff8800')
+        self.assertIn('staged for the next gate loaded', accepted)
+        self.assertNotIn('TD-1 TD1-BENCH:', accepted)
+
+        deduped = self._meta(console, '/td1 4.2 ff8800')
+        self.assertIn('TD-1 TD1-BENCH: status_only: already staged', deduped)
+
+    def test_the_same_filament_presented_twice_only_stages_once(self):
+        """
+        A re-measurement is not a new filament. The dedupe is real behavior, so the
+        command has to SAY it declined - otherwise it reads as a broken command.
+        """
+        console = self._console()
+        self._meta(console, '/td1 4.2 ff8800')
+        self.assertIn('already staged', self._meta(console, '/td1 4.2 ff8800'))
+
+    def test_taking_the_filament_away_restarts_the_pending_window(self):
+        """
+        Removal is not a cancel. It is the BETTER moment to start the countdown - you
+        have finished at the bench and are walking to the printer - so the staged
+        measurement must survive it, and the scanner must read as present-but-idle
+        rather than as an unplug.
+        """
+        console = self._console()
+        self._meta(console, '/td1 4.2')
+        self._meta(console, '/td1 off')
+        device = console.hh.mmu.td1.devices['TD1-BENCH']
+        self.assertTrue(device.connected, 'removal must not read as an unplug')
+        self.assertIsNone(console.hh.moonraker.td1.record('TD1-BENCH'))
+        self.assertIsNotNone(console.hh.mmu.pending_measurement,
+                             'removal discarded the staged measurement')
+        self._preload(console, 3)
+        self.assertEqual(console.hh.mmu.gate_td[3], 4.2)
+
+    def test_unplugging_a_scanner_disconnects_it_and_plugging_it_back_recovers(self):
+        console = self._console()
+        self._meta(console, '/td1 unplug')
+        self.assertFalse(console.hh.mmu.td1.devices['TD1-BENCH'].connected)
+        self.assertIn('unplugged', self._meta(console, '/td1'))
+        self._meta(console, '/td1 plug')
+        self.assertTrue(console.hh.mmu.td1.devices['TD1-BENCH'].connected)
+
+    def test_a_device_fault_is_reported_as_one(self):
+        console = self._console()
+        self._meta(console, '/td1 fail')
+        device = console.hh.mmu.td1.devices['TD1-BENCH']
+        self.assertTrue(device.connected, 'a faulty scanner is still plugged in')
+        self.assertIn('simulated optical fault', device.error or '')
+
+    def test_a_bare_tag_lists_the_readers_and_the_spools_it_can_resolve(self):
+        console = self._console()
+        report = self._meta(console, '/tag')
+        self.assertIn('unit0_nfc', report)
+        self.assertIn('shared on unit0 - present by hand', report)
+        self.assertIn('BADCAFE005 (PLA Matte)', report)
+
+    def test_a_bare_td1_reports_every_scanner(self):
+        console = self._console()
+        self.assertIn('nothing presented', self._meta(console, '/td1'))
+        self._meta(console, '/td1 1.25 00ff00')
+        report = self._meta(console, '/td1')
+        self.assertIn('TD 1.25, color 00ff00', report)
+
+    def test_an_unparseable_measurement_explains_the_grammar(self):
+        console = self._console()
+        self.assertIn('usage:', self._meta(console, '/td1 bogus'))
+
+    def test_the_default_profile_carries_both_topologies_at_once(self):
+        """
+        unit0 off-path, unit1 in-path - the same split as the NFC readers, and for the
+        same reason: they are different code paths and one machine should exercise
+        both. unit1's is ONE scanner serving every gate on the unit, which is spelled
+        as the same serial repeated; unit0's gates have no in-path scanner at all.
+        """
+        console = self._console()
+        unit0 = console.hh.mmu.mmu_unit(0).td1_manager
+        unit1 = console.hh.mmu.mmu_unit(9).td1_manager
+        self.assertEqual(unit0.shared_device.serial, 'TD1-BENCH')
+        self.assertEqual([unit0.serial_for(g) for g in range(9)], [''] * 9)
+        self.assertIsNone(unit1.shared_device)
+        self.assertEqual([unit1.serial_for(g) for g in range(9, 13)], ['TD1-VVD'] * 4)
+        self.assertEqual(console.hh.mmu.td1.gates_for('TD1-VVD'), [9, 10, 11, 12])
+
+    def test_one_scanner_measures_several_gates_on_the_vvd_unit(self):
+        """
+        Two gates off one scanner, which is the case attribution has to get right: the
+        reading is written to whichever gate's filament produced it, not to whoever
+        asked last.
+        """
+        console = self._console()
+        self._meta(console, '/td1 3.3 00ff00 10')
+        console._dispatch('MMU_CHECK_GATE GATES=9,10 TD1=1')
+        self.assertEqual(console.hh.mmu.gate_td[9:11], [3.3, 3.3])
+        self.assertEqual(console.hh.mmu.gate_td[:9], [None] * 9, 'unit0 was measured too')
+        self.assertEqual(console.hh.errors, [])
+
+    def test_nfc_and_td1_report_in_the_same_shape(self):
+        """
+        The point of the default profile carrying both: the two status reports are
+        read side by side, so they are grouped and punctuated the same way. This is
+        the assertion that notices if one of them drifts.
+        """
+        console = self._console()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            console.run_command('MMU_NFC')
+            console.run_command('MMU_TD1')
+        message = out.getvalue()
+        self.assertIn('MMU NFC readers:', message)
+        self.assertIn('MMU TD-1 readers:', message)
+        for head in ('shared:   enabled=1, active=1, alive=1,',
+                     'offpath:  enabled=1, connected=1, mode=',
+                     'gate 12:  enabled=1, active=1, alive=1,',
+                     'gate 12:  enabled=1, connected=1, mode='):
+            self.assertIn(head, message)
+        # Both group by unit, and only because this machine has more than one
+        self.assertEqual(message.count('Unit unit0:'), 2)
+        self.assertEqual(message.count('Unit unit1:'), 2)
+
+    # -- in-path, where filament crossing the scanner is the measurement ----
+    def test_an_in_path_scanner_measures_the_gates_check_gate_loads(self):
+        console = self._console('--profile', 'td1_shared')
+        self._meta(console, '/td1 3.3 00ff00')
+        console._dispatch('MMU_CHECK_GATE GATES=0,1 TD1=1')
+        self.assertEqual(console.hh.mmu.gate_td[:2], [3.3, 3.3])
+        self.assertEqual(console.hh.mmu.gate_td1_color[:2], ['00ff00', '00ff00'])
+        self.assertEqual(console.hh.errors, [])
+
+    def test_a_gate_with_no_scanner_of_its_own_says_so(self):
+        console = self._console('--profile', 'td1_advanced')
+        self.assertIn('no TD-1 scanner serves gate 2', self._meta(console, '/td1 1.5 ffffff 2'))
+
+
+class TestPromptRedraw(unittest.TestCase):
+    """
+    Output arriving while you sit at the prompt - a pending timeout, the NFC poll - is
+    printed above the prompt, which is then rebuilt. What gets rebuilt must be what you
+    typed and nothing else.
+    """
+
+    PROFILE = 'boxturtle'
+
+    def _console(self):
+        console = console_mod.Console(console_mod.parse_args(
+            ['--profile', self.PROFILE, '--plain', '--no-log', '--header', 'off',
+             '--no-sim-time']))
+        self.addCleanup(console.close)
+        console.boot()
+        return console
+
+    def test_a_stale_readline_buffer_is_not_redrawn_as_typing(self):
+        """
+        macOS libedit can hand back the PREVIOUS command from get_line_buffer() until
+        the first keystroke of the next line. Without the baseline, a timeout firing at
+        an untouched prompt redraws it as '> MMU_GATE_MAP', which reads as if the user
+        typed it.
+        """
+        console = self._console()
+        console._prompt_buffer = 'MMU_GATE_MAP'
+        with mock.patch.object(console_mod, 'HAVE_READLINE', True), \
+                mock.patch.object(console_mod, 'readline', create=True) as rl:
+            rl.get_line_buffer.return_value = 'MMU_GATE_MAP'
+            self.assertEqual(console._line_buffer(), '')
+            # Anything actually typed differs from the baseline and survives
+            rl.get_line_buffer.return_value = 'MMU_GATE_MAP GATE=1'
+            self.assertEqual(console._line_buffer(), 'MMU_GATE_MAP GATE=1')
+
+    def test_a_clean_prompt_keeps_real_typing(self):
+        console = self._console()
+        console._prompt_buffer = ''
+        with mock.patch.object(console_mod, 'HAVE_READLINE', True), \
+                mock.patch.object(console_mod, 'readline', create=True) as rl:
+            rl.get_line_buffer.return_value = 'MMU_HO'
+            self.assertEqual(console._line_buffer(), 'MMU_HO')
+            rl.get_line_buffer.return_value = ''
+            self.assertEqual(console._line_buffer(), '')
+
+
+class TestSharedNfcSimulation(unittest.TestCase):
+    """
+    /tag against a SHARED reader, which is the half /tag could not previously reach.
+
+    A common reader is bound to no gate, so VirtualNfcChip._visible_tag() never
+    consults the filament model for it - a tag attached to a gate's filament is
+    invisible to it however the selector is parked. Presenting by hand is the only
+    route, and it is the gesture the default profile's unit0 exists to exercise.
+
+    UIDs come from Session.spools_for_gate_map's 'BADCAFE%03X' scheme, so a lookup
+    actually resolves in the fake Spoolman rather than erroring as an unknown tag.
+    """
+
+    def setUp(self):
+        self.console = console_mod.Console(console_mod.parse_args(
+            ['--plain', '--no-log', '--header', 'off', '--no-sim-time']))
+        self.addCleanup(self.console.close)
+        self.console.boot()
+
+    def _meta(self, line):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.console.meta(line)
+        return out.getvalue()
+
+    def _preload(self, gate):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.console.meta('/place %d -40' % gate)
+            self.console.run_command('MMU_PRELOAD GATE=%d' % gate)
+
+    def test_presenting_a_tag_resolves_its_spool_onto_the_next_gate_preloaded(self):
+        self._meta('/tag BADCAFE005 unit0')
+        self._preload(0)
+        mmu = self.console.hh.mmu
+        self.assertEqual(mmu.gate_spool_rfid[0], 'BADCAFE005')
+        self.assertEqual(mmu.gate_filament_name[0], 'PLA Matte')
+        self.assertEqual(self.console.hh.errors, [])
+
+    def test_a_staged_tag_and_when_it_is_discarded_are_in_status(self):
+        mmu = self.console.hh.mmu
+        self._meta('/tag BADCAFE005 unit0')
+        now = mmu.reactor.monotonic()
+        status = mmu.get_status(now)
+        self.assertEqual(status['pending_nfc_tag'], dict(uid='BADCAFE005', unit=0, deep_read=False))
+        self.assertIsInstance(status['pending_spool_id_timeout'], int)
+        self.assertTrue(now < status['pending_spool_id_timeout'] <= now + mmu.p.spoolman_pending_id_timeout + 1)
+        mmu.cancel_pending()
+        status = mmu.get_status(mmu.reactor.monotonic())
+        self.assertIsNone(status['pending_nfc_tag'])
+        self.assertIsNone(status['pending_spool_id_timeout'])
+
+    def test_a_gate_with_no_reader_says_so_and_names_the_unit(self):
+        """
+        No fallback: acting on the shared reader would touch every other gate on the
+        unit. The error is the documentation - it prints the command to run.
+        """
+        for typed in ('/tag BADCAFE005 0', '/tag BADCAFE005'):
+            message = self._meta(typed)
+            self.assertIn('gate 0 has no NFC reader of its own', message)
+            self.assertIn('/tag BADCAFE005 unit0', message)
+        self.assertIsNone(self.console.hh.chip('unit0_nfc').presented)
+        self.assertIsNone(self.console.fil.tags.get(0))
+
+    def test_a_unit_addresses_its_shared_reader(self):
+        message = self._meta('/tag BADCAFE005 unit0')
+        self.assertNotIn('!!', message)
+        self.assertEqual(self.console.hh.chip('unit0_nfc').presented.uid, 'BADCAFE005')
+        self._preload(0)
+        self.assertEqual(self.console.hh.mmu.gate_spool_rfid[0], 'BADCAFE005')
+
+    def test_the_reader_name_is_accepted_too(self):
+        """What the config calls it, and what /tag prints in the listing."""
+        self._meta('/tag BADCAFE005 unit0_nfc')
+        self.assertEqual(self.console.hh.chip('unit0_nfc').presented.uid, 'BADCAFE005')
+
+    def test_a_unit_with_no_shared_reader_says_so(self):
+        self.assertIn('no shared NFC reader', self._meta('/tag BADCAFE005 unit1'))
+
+    def test_a_gate_with_its_own_reader_still_gets_a_filament_placement(self):
+        """The fallback must not swallow the per-gate form - unit1's gates have one."""
+        self._meta('/tag BADCAFE009 9')
+        self.assertIsNotNone(self.console.fil.tags.get(9))
+        self.assertIsNone(self.console.hh.chip('unit1_nfc01').presented)
+
+    def test_a_second_tag_is_read_once_the_cooldown_expires(self):
+        """
+        NFC_TAG_HOLD_TIME stands the reader down for 5s after it acts on a tag, which
+        is longer than the poll interval - so the wait has to outlast it or presenting
+        two tags in a row looks broken.
+        """
+        self._meta('/tag BADCAFE005 unit0')
+        chip = self.console.hh.chip('unit0_nfc')
+        before = chip.reads
+        self._meta('/tag BADCAFE007 unit0')
+        self.assertGreater(chip.reads, before, 'the second tag was never read')
+
+    def test_taking_the_tag_off_leaves_the_reader_seeing_nothing(self):
+        self._meta('/tag BADCAFE005 unit0')
+        self._meta('/tag off unit0')
+        self.assertIsNone(self.console.hh.chip('unit0_nfc').presented)
+
+    def test_an_unknown_target_names_the_shared_readers(self):
+        message = self._meta('/tag BADCAFE005 no_such_reader')
+        self.assertIn('unit0 (unit0_nfc)', message)
+
+    def test_off_on_a_gate_points_at_the_command_that_does_it(self):
+        # Gate 9's tag lives on its filament, so /remove is what takes it away
+        self.assertIn('/remove 9', self._meta('/tag off 9'))
+
+
+class TestBufferAndEncoderCommands(unittest.TestCase):
+    """/buffer and /encoder edit simulator objects that are not MMU_TEST_CONFIG parameters."""
+
+    def setUp(self):
+        self.console = console_mod.Console(console_mod.parse_args(
+            ['--profile', 'ercf_vvd', '--no-log', '--plain']))
+        self.addCleanup(self.console.close)
+        self.console.boot()
+        self.units = self.console.hh.mmu.mmu_machine.units
+
+    def meta(self, line):
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.console.meta(line)
+        return output.getvalue()
+
+    def test_buffer_edit_updates_the_object_and_physical_model(self):
+        buffer = next(u.buffer for u in self.units if u.buffer is not None)
+        output = self.meta('/buffer %s RANGE=12 MAXRANGE=20 SPRING=neutral' % buffer.name)
+        self.assertNotIn('!!', output)
+        self.assertEqual((buffer.buffer_range, buffer.buffer_maxrange, buffer.buffer_spring_state), (12, 20, 'neutral'))
+        self.assertEqual(self.console.hh.filament().buffers[buffer.name]['maxrange'], 20)
+        self.assertIn('RANGE=12 MAXRANGE=20 SPRING=neutral', output)
+        self.assertIn('RANGE=12 MAXRANGE=20 SPRING=neutral', self.meta('/buffer %s' % buffer.name))
+
+    def test_buffer_rejects_invalid_values_and_unknown_names(self):
+        buffer = next(u.buffer for u in self.units if u.buffer is not None)
+        before = (buffer.buffer_range, buffer.buffer_maxrange, buffer.buffer_spring_state)
+        for bad in ('RANGE=999', 'RANGE=abc', 'SPRING=bad', 'WIDTH=1'):
+            self.assertIn('!!', self.meta('/buffer %s %s' % (buffer.name, bad)), bad)
+        self.assertIn('!!', self.meta('/buffer missing RANGE=1'))
+        self.assertEqual((buffer.buffer_range, buffer.buffer_maxrange, buffer.buffer_spring_state), before)
+
+    def test_encoder_edit_validates_values_and_preserves_position(self):
+        encoder = self.units[0].encoder
+        # Model one physical encoder shared by both units using the gate map.
+        self.units[1].encoders = [encoder]
+        self.units[1].encoders_by_gate = [encoder] * self.units[1].num_gates
+        encoder.add_unit(self.units[1])
+        encoder.set_distance(100)
+        distance = encoder.get_distance()
+        self.assertNotIn('!!', self.meta('/encoder %s RESOLUTION=0.25' % encoder.name))
+        self.assertLessEqual(abs(encoder.get_distance() - distance), .125)
+        self.assertEqual(encoder.get_resolution(), .25)
+        for bad in ('RESOLUTION=0', 'AVERAGE_SAMPLES=1.5', 'DESIRED_HEADROOM=nan', 'ENCODER_PIN=PA1'):
+            self.assertIn('!!', self.meta('/encoder %s %s' % (encoder.name, bad)), bad)
+        self.assertEqual(encoder.get_resolution(), .25)
+
+    def test_an_edit_reaches_the_telemetry_stream_at_once(self):
+        from extras.mmu.telemetry.capture import TelemetryCapture
+        buffer = next(u.buffer for u in self.units if u.buffer is not None)
+        capture = TelemetryCapture(self.console.hh.mmu)
+        self.addCleanup(capture.close)
+        self.meta('/buffer %s RANGE=%g' % (buffer.name, buffer.buffer_range - 1))
+        records = capture.read()['records']
+        self.assertEqual([r['event'] for r in records], ['session', 'state_delta', 'sim_settings_changed'])
+        self.assertTrue(any(c['path'][-1] == 'buffer_range' for c in records[1]['changes']))
+
+
 if __name__ == '__main__':
     unittest.main()
+
+class TestForcedEntrySensor(unittest.TestCase):
+    """Forcing an empty gate's entry sensor starts a preload that cannot find any filament."""
+
+    def setUp(self):
+        self.console = console_mod.Console(console_mod.parse_args(
+            ['--profile', 'kms', '--plain', '--no-log', '--header', 'off']))
+        self.addCleanup(self.console.close)
+        self.out = io.StringIO()
+        with contextlib.redirect_stdout(self.out):
+            self.console.boot()
+            self.console.meta('/remove 1')
+            self.console.advance(3.)                            # A sensor is ignored just after it changes
+
+    def test_the_preload_takes_its_time_and_the_sensor_holds_until_released(self):
+        hh = self.console.hh
+        entry = hh.sensor('mmu_entry_1')
+        before = hh.reactor.monotonic()
+        with contextlib.redirect_stdout(self.out):
+            self.console.meta('/sensor mmu_entry_1 on')
+            self.console.advance(1.)                            # The insert is acted on after a delay
+        # Two homing attempts of 300mm at 50mm/s
+        self.assertGreaterEqual(hh.reactor.monotonic() - before, 12.)
+        self.assertTrue(entry.present, 'the moves let the forced sensor go')
+        # Not empty: the sensor still says there is filament
+        self.assertEqual(hh.mmu.gate_maps.gate_status[1], -1)
+        with contextlib.redirect_stdout(self.out):
+            self.console.meta('/sensor mmu_entry_1 auto')
+        self.assertFalse(entry.present)
+        self.assertEqual(hh.errors, [])
+
+
+class TestEventDuringACommand(unittest.TestCase):
+    def test_an_insert_during_a_tool_change_preloads_once_it_has_finished(self):
+        console = console_mod.Console(console_mod.parse_args(
+            ['--profile', 'kms', '--plain', '--no-log', '--header', 'off']))
+        self.addCleanup(console.close)
+        hh = None
+        with contextlib.redirect_stdout(io.StringIO()):
+            console.boot()
+            hh = console.hh
+            console.meta('/remove 2')
+            console.advance(3.)                                 # A sensor is ignored just after it changes
+
+            def push(eventtime):
+                hh.filament().force('mmu_entry_2', True)
+                hh.sensor('mmu_entry_2').set(True)
+                return hh.reactor.NEVER
+            hh.reactor.register_timer(push, hh.reactor.monotonic() + 3.)
+            mark = len(console.sink)
+            console.run_command('MMU_CHANGE_TOOL TOOL=1')
+            console._finish_event_moves()
+        said = [line for line in console.sink[mark:] if 'Preloading gate 2' in line or 'Load of' in line]
+        # Queued behind the tool change, as Klipper's gcode mutex would have it
+        self.assertEqual(len(said), 2, said)
+        self.assertIn('Load of', said[0])
+        self.assertIn('Preloading gate 2', said[1])
+
+
+class TestEventOutputWhileServing(unittest.TestCase):
+    def test_a_preload_started_from_the_web_ui_prints_its_first_line(self):
+        console = console_mod.Console(console_mod.parse_args(
+            ['--profile', 'kms', '--plain', '--no-log', '--header', 'off', '--serve', '0', '--live']))
+        self.addCleanup(console.close)
+        with contextlib.redirect_stdout(io.StringIO()):
+            console.boot()
+            console.meta('/remove 1')
+            console.advance(3.)                                 # A sensor is ignored just after it changes
+        console.live = console._at_prompt = True
+        console.bridge.clients.add(mock.Mock())
+        request = {'jsonrpc': '2.0', 'id': 1, 'method': 'sim.console.sensor',
+                   'params': {'name': 'mmu_entry_1', 'triggered': True}}
+        console.bridge.inbox.put((None, json.dumps(request), None))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(console_mod, 'raw_stdout', lambda: out), \
+                mock.patch('time.sleep'):
+            for _ in range(8):
+                console._last_tick = time.monotonic() - 1.
+                console._tick()
+        self.assertIn('Preloading gate 1...', out.getvalue())
+        self.assertIn('was not able to complete preload', out.getvalue())
+
+
+class TestWaitsTakeTime(unittest.TestCase):
+    """What a printer waits for, the simulator waits for."""
+
+    def setUp(self):
+        self.console = console_mod.Console(console_mod.parse_args(
+            ['--profile', 'kms', '--plain', '--no-log', '--header', 'off']))
+        self.addCleanup(self.console.close)
+        self.out = io.StringIO()
+        with contextlib.redirect_stdout(self.out):
+            self.console.boot()
+
+    def test_a_dwell_takes_its_time(self):
+        hh = self.console.hh
+        before = hh.reactor.monotonic()
+        hh.mmu.movequeue_dwell(2.)
+        self.assertAlmostEqual(hh.reactor.monotonic() - before, 2., places=3)
+
+    def test_timers_run_while_a_command_pauses(self):
+        reactor = self.console.hh.reactor
+        fired = []
+        def timer(eventtime):
+            fired.append(eventtime)
+            return reactor.NEVER
+        start = reactor.monotonic()
+        reactor.register_timer(timer, start + 1.)
+        reactor.pause(start + 2.)
+        self.assertAlmostEqual(reactor.monotonic() - start, 2., places=3)
+        self.assertEqual(len(fired), 1, 'the pause skipped over a timer that was due')
+
+    def test_a_heater_takes_time_to_heat_and_cools_when_off(self):
+        hh = self.console.hh
+        heater = hh.printer.lookup_object('extruder').get_heater()
+        start = heater.smoothed_temp
+        before = hh.reactor.monotonic()
+        with contextlib.redirect_stdout(self.out):
+            self.console.run_command('M109 S%d' % (start + 30))
+        self.assertAlmostEqual(heater.smoothed_temp, start + 30)
+        self.assertAlmostEqual(hh.reactor.monotonic() - before, 30 / heater.heat_rate, places=3)
+        with contextlib.redirect_stdout(self.out):
+            self.console.run_command('M104 S0')
+            self.console.advance(10.)
+        self.assertAlmostEqual(heater.smoothed_temp, start + 30 - 10 * heater.cool_rate, places=3)
+        self.assertEqual(hh.errors, [])
+
+
+class TestToolheadMacrosTakeTime(unittest.TestCase):
+    def test_cutting_and_forming_a_tip_last_long_enough_to_be_seen_when_paced(self):
+        for profile, action in (('ercf_vvd', 'Cutting Tip'), ('tradrack', 'Forming Tip')):
+            with self.subTest(profile=profile), no_tty():
+                console = console_mod.Console(console_mod.parse_args(
+                    ['--profile', profile, '--no-serve', '--no-log', '--plain', '--header', 'off', '--no-sim-time']))
+                self.addCleanup(console.close)
+                console.boot()
+                seen = set()
+                console.hh.printer.harness_pace_observer = lambda: seen.add(console.hh.mmu.get_status(0)['action'])
+                console.hh.set_pacing(0.2, wall=False)
+                console.run_command('MMU_LOAD')
+                console.run_command('MMU_UNLOAD')
+                self.assertIn(action, seen)
+
+    def test_a_purge_lasts_long_enough_to_be_seen_when_paced(self):
+        with no_tty():
+            console = console_mod.Console(console_mod.parse_args(
+                ['--profile', 'ercf_vvd', '--no-serve', '--no-log', '--plain', '--header', 'off', '--no-sim-time']))
+            self.addCleanup(console.close)
+            console.boot()
+            seen = set()
+            console.hh.printer.harness_pace_observer = lambda: seen.add(console.hh.mmu.get_status(0)['action'])
+            console.hh.set_pacing(0.2, wall=False)
+            console.run_command('MMU_SELECT GATE=0')
+            console.run_command('MMU_LOAD')
+            self.assertIn('Purging', seen)
+
+
+class TestToolheadMovesArePaced(unittest.TestCase):
+    def _console(self):
+        with no_tty():
+            console = console_mod.Console(console_mod.parse_args(
+                ['--profile', 'ercf_vvd', '--no-serve', '--no-log', '--plain', '--header', 'off', '--no-sim-time']))
+        self.addCleanup(console.close)
+        with no_tty():
+            console.boot()
+        return console
+
+    def test_a_toolhead_move_and_a_dwell_take_their_own_time_when_paced(self):
+        console = self._console()
+        reactor = console.hh.reactor
+        console.run_command('M83')
+        start = reactor.monotonic()
+        console.run_command('G1 E10 F300')
+        self.assertEqual(reactor.monotonic(), start)          # Unpaced: no time at all
+        console.hh.set_pacing(1., wall=False)
+        console.run_command('G1 E10 F300')
+        console.run_command('G4 P500')
+        self.assertAlmostEqual(reactor.monotonic() - start, 2.5, places=3)
+
+    def test_a_move_that_travels_and_extrudes_takes_the_time_of_its_travel(self):
+        """Klipper applies the feedrate to the travel; the extruder keeps up, however far it feeds."""
+        console = self._console()
+        reactor = console.hh.reactor
+        console.run_command('G91')
+        console.run_command('M83')
+        console.hh.set_pacing(1., wall=False)
+        start = reactor.monotonic()
+        console.run_command('G1 Z1 E10 F60')
+        self.assertAlmostEqual(reactor.monotonic() - start, 1., places=3)
+
+    def test_a_restored_position_is_moved_to_at_the_speed_given_in_mm_per_second(self):
+        console = self._console()
+        toolhead = console.hh.printer.lookup_object('toolhead')
+        console.run_command('SAVE_GCODE_STATE NAME=here')
+        console.run_command('G91')
+        console.run_command('G1 X10 F600')
+        console.run_command('RESTORE_GCODE_STATE NAME=here MOVE=1 MOVE_SPEED=200')
+        self.assertEqual(toolhead.moves[-1][1], 200.)
+
+
+class TestCutBeforeTheExtruder(unittest.TestCase):
+    def test_the_tension_pulled_before_the_cut_leaves_the_filament_end_at_the_blade(self):
+        """The gear tensions the filament for the cut and returns it after, so the cut check clears the hall sensor."""
+        with no_tty():
+            console = console_mod.Console(console_mod.parse_args(
+                ['--profile', 'qidi_plus4', '--no-serve', '--no-log', '--plain', '--header', 'off', '--no-sim-time']))
+        self.addCleanup(console.close)
+        with no_tty():
+            console.boot()
+            console.run_command('MMU_LOAD')
+            console.run_command('MMU_UNLOAD')
+        self.assertEqual(console.hh.errors, [])
+        self.assertEqual(console.hh.mmu.filament_pos, 0)
+
+
+    def test_a_cut_end_that_springs_clear_of_the_hall_sensor_is_recorded_after_the_cut(self):
+        with no_tty():
+            console = console_mod.Console(console_mod.parse_args(
+                ['--profile', 'qidi_plus4', '--no-serve', '--no-log', '--plain', '--header', 'off', '--no-sim-time']))
+        self.addCleanup(console.close)
+        with no_tty():
+            console.boot()
+            console.run_command('MMU_LOAD')
+            from extras.mmu.telemetry.capture import TelemetryCapture
+            capture = TelemetryCapture(console.hh.mmu)
+            self.addCleanup(capture.close)
+            console.cut_rng = SimpleNamespace(uniform=lambda low, high: high)
+            console.run_command('MMU_UNLOAD')
+        records = capture.read(limit=1000)['records']
+        cut = next(i for i, r in enumerate(records) if r['event'] == 'cut')
+        cleared = next(i for i, r in enumerate(records) if r['event'] == 'state_delta' and any(
+            c['path'][-2:] == ['default:extruder', 'triggered'] and c['value'] is False for c in r['changes']))
+        self.assertGreater(cleared, cut)
+        self.assertEqual(console.hh.mmu.filament_pos, 0)
+
+
+class TestEncoderPosition(unittest.TestCase):
+    def test_an_encoder_configured_before_the_shared_exit_counts_filament_that_has_not_reached_the_exit(self):
+        with no_tty():
+            console = console_mod.Console(console_mod.parse_args(
+                ['--profile', 'qidi_plus4', '--no-serve', '--no-log', '--plain', '--header', 'off', '--no-sim-time']))
+        self.addCleanup(console.close)
+        with no_tty():
+            console.boot()
+            console.run_command('MMU_TEST_CONFIG GATE_ENDSTOP_TO_ENCODER=-10')
+        mmu, fil = console.hh.mmu, console.fil
+        gate = mmu.gate_selected
+        exit_at = fil.landmark('mmu_shared_exit', gate)
+        counted = mmu.encoder(gate).get_distance()
+        fil.advance(gate, exit_at - 1. - fil.tip[gate])
+        self.assertGreater(mmu.encoder(gate).get_distance(), counted)
+
+
+class TestLiveFilamentPosition(unittest.TestCase):
+    def test_the_live_position_advances_through_a_paced_move_and_ends_where_it_was_sent(self):
+        with no_tty():
+            console = console_mod.Console(console_mod.parse_args(
+                ['--profile', 'ercf_vvd', '--no-serve', '--no-log', '--plain', '--header', 'off', '--no-sim-time']))
+            self.addCleanup(console.close)
+            console.boot()
+            mmu, reactor = console.hh.mmu, console.hh.reactor
+            seen = set()
+            console.hh.printer.harness_pace_observer = lambda: seen.add(mmu.get_status(reactor.monotonic())['filament_position_live'])
+            console.hh.set_pacing(0.2, wall=False)
+            console.run_command('MMU_SELECT GATE=0')
+            console.run_command('MMU_LOAD')
+            status = mmu.get_status(reactor.monotonic())
+            self.assertGreater(status['filament_position'], 700.)
+            self.assertAlmostEqual(status['filament_position_live'], status['filament_position'], delta=0.1)
+            self.assertGreater(len([pos for pos in seen if 100. < pos < 700.]), 5)   # The Bowden move, which filament_position reports only once it ends
+
+
+class TestIdleTimeoutStandIn(unittest.TestCase):
+    def test_a_pause_after_a_load_reports_when_the_idle_timeout_expires_and_then_expires(self):
+        with no_tty():
+            console = console_mod.Console(console_mod.parse_args(
+                ['--profile', 'ercf_vvd', '--no-serve', '--no-log', '--plain', '--header', 'off', '--no-sim-time']))
+            self.addCleanup(console.close)
+            console.boot()
+            hh = console.hh
+            idle = hh.printer.lookup_object('idle_timeout')
+            console.run_command('MMU_LOAD')
+            console.run_command('MMU_PAUSE FORCE_IN_PRINT=1')
+            self.assertEqual(idle.state, 'Ready')
+            now = hh.reactor.monotonic()
+            deadline = hh.mmu.get_status(now)['idle_timeout_time']
+            self.assertGreater(deadline, now)
+            console._meta_advance(['5'])
+            self.assertEqual(hh.mmu.get_status(hh.reactor.monotonic())['idle_timeout_time'], deadline)
+            console.run_command('SET_IDLE_TIMEOUT TIMEOUT=30')
+            console._meta_advance(['31'])
+            self.assertEqual(idle.state, 'Idle')
+            self.assertIsNone(hh.mmu.get_status(hh.reactor.monotonic())['idle_timeout_time'])
+
+
+class TestWebProfileRestart(unittest.TestCase):
+    def test_a_restart_from_the_web_keeps_the_pace_typed_at_the_console(self):
+        from test.hh.webui_bridge import WebUiBridge
+        with no_tty():
+            console = console_mod.Console(console_mod.parse_args(
+                ['--profile', 'boxturtle', '--no-serve', '--no-log', '--plain', '--header', 'off']))
+            self.addCleanup(console.close)
+            console.boot()
+            console.bridge = WebUiBridge(console.hh, console._run_for_bridge, port=0)
+            self.assertEqual(console.args.realtime, 1.)   # Real time unless asked otherwise
+            with contextlib.redirect_stdout(io.StringIO()):
+                console.meta('/realtime 0.5')
+            console._restart_for_web('boxturtle')
+            self.assertEqual((console.args.realtime, console.hh.pacing), (0.5, 1.))
+            with contextlib.redirect_stdout(io.StringIO()):
+                console.meta('/pace 0.25')       # The old name still works
+            self.assertEqual(console.args.realtime, 0.25)
+
+    def test_restart_rebinds_connected_telemetry_for_same_and_new_profile(self):
+        from test.hh.webui_bridge import WebUiBridge
+        with no_tty():
+            console = console_mod.Console(console_mod.parse_args(
+                ['--profile', 'boxturtle', '--no-serve', '--no-log', '--plain', '--header', 'off']))
+            self.addCleanup(console.close)
+            console.boot()
+            bridge = WebUiBridge(console.hh, console._run_for_bridge, port=0)
+            console.bridge = bridge
+            batches = []
+            first = bridge.telemetry_stream.subscribe('console', batches.append, lambda: False)
+            for profile in ('boxturtle', 'ercf_vvd'):
+                with self.subTest(profile=profile):
+                    previous_mmu = console.hh.mmu
+                    console._restart_for_web(profile)
+                    stream = bridge.telemetry_stream
+                    self.assertIs(stream.mmu, console.hh.mmu)
+                    self.assertIs(stream.capture, bridge.console_support.telemetry_capture)
+                    self.assertIsNot(stream.mmu, previous_mmu)
+                    stream.pump()
+                    baseline = batches[-1]
+                    self.assertTrue(baseline['reset'])
+                    self.assertNotEqual(baseline['stream_id'], first['stream_id'])
+                    self.assertEqual(baseline['records'][0]['session_id'], console.hh.mmu.movement_telemetry.session_id)
+                    stream.ack('console', first['stream_id'], first['delivery_id'])
+                    self.assertIsNotNone(stream.clients['console']['inflight'])
+                    stream.ack('console', baseline['stream_id'], baseline['delivery_id'])
+                    console.hh.mmu.movement_telemetry.state('cut')
+                    stream.pump()
+                    self.assertTrue(any(r['event'] == 'cut' for r in batches[-1]['records']))
+                    first = baseline

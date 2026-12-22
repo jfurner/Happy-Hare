@@ -44,6 +44,7 @@ class BaseSelector:
     plumbing used by selector implementations.
     """
     PARAMS_CLS = TunableParametersBase # Empty parameters in case selector doesn't have parameters (like VirtualSelector)
+    can_measure_spring = False # filament_release(measure=True) can measure encoder spring-back
 
     def __init__(self, config, mmu_unit, unit_params):
         self.config = config
@@ -68,7 +69,7 @@ class BaseSelector:
 
     # Prevent overriding of methods with physical gate number as parameter
     # It is important and all selector logic works with local gates
-    _final_methods = {"select_gate, restore_gate"}
+    _final_methods = {"select_gate", "restore_gate"}
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
@@ -102,7 +103,8 @@ class BaseSelector:
         Select physical gate position. Maybe a no-op if already selected.
         Don't override this method, instead override _select_gate() after the local gate translation.
         """
-        if not self.mmu_unit.calibrator.check_calibrated(CALIBRATED_SELECTOR):
+        bypass_needs_no_carriage = gate == TOOL_GATE_BYPASS and not self.has_bypass()
+        if not bypass_needs_no_carriage and not self.mmu_unit.calibrator.check_calibrated(CALIBRATED_SELECTOR):
             raise MmuError(f"Selector is not calibrated on %s" % self.mmu_unit.name)
 
         lgate = self._local_gate(gate)
@@ -267,8 +269,8 @@ class PhysicalSelector(BaseSelector, object):
         settled by the time mmu_gate_maps.load_persisted_state() decides whether to keep the
         persisted gate.
 
-        NOTE: a bare M84 / TURN_OFF_MOTORS de-energises the selector through klipper's
-        stepper_enable without Happy Hare seeing it, so last_pos survives a de-energising we
+        NOTE: a bare M84 / TURN_OFF_MOTORS de-energizes the selector through klipper's
+        stepper_enable without Happy Hare seeing it, so last_pos survives a de-energizing we
         never observed. Trusting it is a pre-existing assumption of this scheme, not something
         the gate fallback adds.
         """
@@ -286,6 +288,10 @@ class PhysicalSelector(BaseSelector, object):
                 self.var_manager.set(VARS_MMU_SELECTOR_LAST_POS, last_pos, namespace=self.mmu_unit.name)
 
         if last_pos is not None:
+            stepper = getattr(self, 'selector_stepper', None)
+            if stepper is not None and stepper.mcu_disconnected():
+                self.mmu.log_always("Warning: MMU mcu for unit '%s' is disconnected. Selector position not restored" % self.mmu_unit.name)
+                return
             self._restore_position(last_pos)
             self.is_homed = True
 
@@ -348,7 +354,8 @@ class PhysicalSelector(BaseSelector, object):
 
     def _select_gate(self, lgate):
         if lgate == TOOL_GATE_UNKNOWN: return
-        if self.requires_homing and not self.is_homed:
+        bypass_needs_no_carriage = lgate == TOOL_GATE_BYPASS and not self.has_bypass()
+        if self.requires_homing and not self.is_homed and not bypass_needs_no_carriage:
             raise MmuError(f"Selector is not homed on %s" % self.mmu_unit.name)
         super()._select_gate(lgate)
 
@@ -445,7 +452,7 @@ class MmuSoaktestSelectorCommand(BaseCommand):
     HELP_BRIEF = "Soak test of selector movement"
     HELP_PARAMS = (
         "%s: %s\n" % (CMD, HELP_BRIEF)
-        + "UNIT  = #(int) Optional if only one unit fitted to printer\n"
+        + "UNIT  = #(int)|ALL Optional if only one unit fitted to printer\n"
         + "LOOP  = #(int) Test loops (default 10)\n"
         + "GRIP  = [0|1]  Force filament gripping after selection where optional\n"
         + "HOME  = [0|1]  Randomized homing\n"
@@ -467,24 +474,33 @@ class MmuSoaktestSelectorCommand(BaseCommand):
             help_supplement=self.HELP_SUPPLEMENT,
             category=CATEGORY_TESTING,
             per_unit=True,
+            all_units_once=True,
         )
 
     def _run(self, gcmd, mmu_unit):
         """
         Run a soak test exercising selector movement across random gates.
 
-        The command supports unit selection, loop count, optional gripping
-        and randomized homing. Errors from the MMU are handled and cause
-        the soak test to abort cleanly.
+        The command supports unit selection (UNIT=ALL picks random gates across all
+        units), loop count, optional gripping and randomized homing. Errors from the
+        MMU are handled and cause the soak test to abort cleanly.
         """
         mmu = self.mmu
 
         if self.check_if_disabled(): return
-        if mmu_unit.selector.check_if_unit_loaded(): return
 
-        if not mmu_unit.calibrator.check_calibrated(CALIBRATED_SELECTOR):
-            mmu.log_error("Operation not possible. Selector not yet calibrated")
+        # Virtual selectors have no selector movement to test
+        units = [mmu_unit] if mmu_unit is not None else list(mmu.mmu_machine.units)
+        units = [u for u in units if isinstance(u.selector, PhysicalSelector)]
+        if not units:
+            mmu.log_error("Operation not possible. No unit with a physical selector")
             return
+
+        for u in units:
+            if u.selector.check_if_unit_loaded(): return
+            if not u.calibrator.check_calibrated(CALIBRATED_SELECTOR):
+                mmu.log_error("Operation not possible. Selector not yet calibrated on %s" % u.name)
+                return
 
         loops = gcmd.get_int('LOOP', 10)
         servo = gcmd.get_int('SERVO', 0) # Legacy option, replaced by generic "GRIP"
@@ -492,29 +508,37 @@ class MmuSoaktestSelectorCommand(BaseCommand):
         home = bool(gcmd.get_int('HOME', 0))
 
         # Test and report using logical system-wide gate numbering (by design user never sees local gate numbers)
-        min_gate, max_gate = mmu_unit.gate_bounds()
-        mmu.log_always("Soak testing selector on %s (gates %d-%d) for %s iterations..." % (mmu_unit.name, min_gate, max_gate, loops))
+        if len(units) == 1:
+            min_gate, max_gate = units[0].gate_bounds()
+            mmu.log_always("Soak testing selector on %s (gates %d-%d) for %s iterations..." % (units[0].name, min_gate, max_gate, loops))
+        else:
+            mmu.log_always("Soak testing selector across %d units (gates %d-%d) for %s iterations..." % (len(units), 0, mmu.num_gates - 1, loops))
 
         # We test fully by going through the MMU controller and not to the selector directly
         try:
             with mmu.wrap_sync_gear_to_extruder():
                 for l in range(loops):
-                    gate = random.randint(min_gate, max_gate)
+                    # Choose gate uniformly across all units under test
+                    gate = random.choice([g for u in units for g in range(u.gate_bounds()[0], u.gate_bounds()[1] + 1)])
+                    unit = mmu.mmu_unit(gate) if len(units) > 1 else units[0]
 
                     if random.randint(0, 10) == 0 and home:
-                        mmu.home_unit(mmu_unit)
+                        mmu.home_unit(unit)
 
-                    if random.randint(0, 10) == 0 and mmu_unit.selector.has_bypass():
-                        mmu.log_always("Testing loop %d / %d. Selecting bypass..." % (l + 1, loops))
-                        mmu_unit.selector._select_gate(TOOL_GATE_BYPASS) # Force local bypass gate
+                    # Select through the controller so the selected gate follows the selector (and telemetry sees it)
+                    if random.randint(0, 10) == 0 and unit.selector.has_bypass():
+                        mmu.log_always("Testing loop %d / %d. Selecting bypass on %s..." % (l + 1, loops, unit.name))
+                        if mmu.mmu_unit() is not unit:
+                            mmu.select_gate(gate) # Handles switching between units
+                        mmu.select_gate(TOOL_GATE_BYPASS)
                     else:
                         mmu.log_always("Testing loop %d / %d. Selecting gate %d..." % (l + 1, loops, gate))
-                        mmu_unit.selector.select_gate(gate)
+                        mmu.select_gate(gate)
 
                     if grip:
-                        mmu_unit.selector.filament_drive()
+                        unit.selector.filament_drive()
         except MmuError as ee:
-            mmu.handle_mmu_error("Soaktest abandoned because of error: %s" % str(ee))
+            mmu.handle_mmu_error(ee.with_message("Soaktest abandoned because of error: %s" % str(ee)))
 
 
 
@@ -601,6 +625,8 @@ class MmuReleaseCommand(BaseCommand):
 
         if gate >= 0:
             if not mmu_unit.filament_always_gripped:
-                mmu_unit.selector.filament_release()
+                if not mmu.is_in_print():
+                    mmu._standalone_sync = False
+                mmu.reset_sync_gear_to_extruder(False, force_grip=True)
             else:
                 mmu.log_error("Selector doesn't allow or not configured to allow filament release")

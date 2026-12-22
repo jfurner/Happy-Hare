@@ -20,12 +20,20 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
+import ast
 import json
 import logging
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
 import unittest
+import zipfile
 
 from test.hh import spoolman
-from test.hh.moonraker import harness
+from test.hh.moonraker import REPO_ROOT, harness, install_component_stubs
 
 logging.getLogger().setLevel(logging.CRITICAL)
 
@@ -69,8 +77,8 @@ class TestInitialisation(MoonrakerTestCase):
             'spoolman_pull_gate_map', 'spoolman_clear_spools_for_printer',
             'spoolman_set_spool_gate', 'spoolman_unset_spool_gate',
             'spoolman_get_spool_info', 'spoolman_display_spool_location',
-            'spoolman_get_spool_by_uid', 'spoolman_set_spool_uid',
-            'moonraker_push_lane_data', 'moonraker_cleanup_lane_data',
+            'spoolman_get_spool_by_uid', 'spoolman_set_spool_uid', 'spoolman_migrate_tags',
+            'moonraker_push_lane_data', 'moonraker_cleanup_lane_data', 'mmu_td1_request',
         }
         self.assertEqual(set(self.hh.server.remote_methods), expected)
 
@@ -116,6 +124,41 @@ class TestInitialisation(MoonrakerTestCase):
             self.assertFalse(hh.mmu_server.spoolman_has_extras)
         finally:
             hh.close()
+
+    def test_native_tag_api_off_below_0_27(self):
+        """Spoolman before 0.27 has no tag API (probe gets 404) - legacy extra-field path."""
+        for version in ('0.18.1', '0.26.9'):
+            with self.subTest(version=version):
+                hh = harness(spoolman_version=version)
+                try:
+                    hh.component_init()
+                    self.assertTrue(hh.mmu_server.spoolman_has_extras)
+                    self.assertFalse(hh.mmu_server.spoolman_has_tags)
+                finally:
+                    hh.close()
+
+    def test_native_tag_api_on_from_0_27(self):
+        """Spoolman >= 0.27.0 ships native NFC/RFID tag links."""
+        for version in ('0.27.0', '0.27.3', '1.0.0'):
+            with self.subTest(version=version):
+                hh = harness(spoolman_version=version)
+                try:
+                    hh.component_init()
+                    self.assertTrue(hh.mmu_server.spoolman_has_extras)
+                    self.assertTrue(hh.mmu_server.spoolman_has_tags)
+                finally:
+                    hh.close()
+
+    def test_native_tag_api_off_when_too_old_or_unreachable(self):
+        for kwargs, offline in (({'spoolman_version': '0.17.0'}, False), ({}, True)):
+            with self.subTest(kwargs=kwargs, offline=offline):
+                hh = harness(**kwargs)
+                try:
+                    hh.db.offline = offline
+                    hh.component_init()
+                    self.assertFalse(hh.mmu_server.spoolman_has_tags)
+                finally:
+                    hh.close()
 
     def test_unreachable_spoolman_does_not_raise(self):
         hh = harness()
@@ -536,6 +579,46 @@ class TestLaneData(MoonrakerTestCase):
         self.assertEqual(lane['nozzle_temp'], 210)
         self.assertIsNone(lane['spool_id'])
 
+    def test_unknown_gate_without_spool_id_keeps_local_metadata(self):
+        self.hh.klippy.extra_status = {
+            'gate_status': [-1, 0, 0, 0],
+            'gate_filament_name': ['PLA Basic', '', '', ''],
+            'gate_material': ['PLA', '', '', ''],
+            'gate_vendor': ['Bambu Lab', '', '', ''],
+            'gate_color': ['00ae42', '', '', ''],
+            'gate_temperature': [210, 200, 200, 200],
+        }
+
+        self.hh.call_remote('moonraker_push_lane_data', gate_ids=[(0, -1)])
+
+        lane = self.hh.server.database.store['lane_data']['lane0']
+        self.assertEqual(lane['name'], 'PLA Basic')
+        self.assertEqual(lane['material'], 'PLA')
+        self.assertEqual(lane['vendor_name'], 'Bambu Lab')
+        self.assertEqual(lane['color'], '00ae42')
+        self.assertEqual(lane['nozzle_temp'], 210)
+        self.assertIsNone(lane['spool_id'])
+
+    def test_unknown_gate_without_local_metadata_is_empty(self):
+        self.hh.klippy.extra_status = {
+            'gate_status': [-1, 0, 0, 0],
+            'gate_filament_name': ['', '', '', ''],
+            'gate_material': ['', '', '', ''],
+            'gate_vendor': ['', '', '', ''],
+            'gate_color': ['', '', '', ''],
+            'gate_temperature': [200, 200, 200, 200],
+        }
+
+        self.hh.call_remote('moonraker_push_lane_data', gate_ids=[(0, -1)])
+
+        lane = self.hh.server.database.store['lane_data']['lane0']
+        self.assertIsNone(lane['name'])
+        self.assertIsNone(lane['material'])
+        self.assertIsNone(lane['vendor_name'])
+        self.assertIsNone(lane['color'])
+        self.assertIsNone(lane['nozzle_temp'])
+        self.assertIsNone(lane['spool_id'])
+
 
 class TestGateAssignment(MoonrakerTestCase):
     SPOOLS = (dict(uid=KNOWN_UID, material='PLA'),
@@ -578,6 +661,87 @@ class TestGateAssignment(MoonrakerTestCase):
         self.hh.call_remote('spoolman_unset_spool_gate', spool_id=None, gate=3,
                             sync=False, silent=True)
         self.assertEqual(self.hh.db.spool_gate(1), -1)
+
+
+class TestSpoolCreatedAfterStartup(MoonrakerTestCase):
+    """
+    #967: a spool created in Spoolman after the cache was built must come back with
+    its real attributes, not an empty dict that makes HH clear the gate.
+    """
+
+    SPOOLS = (dict(material='PLA'),)
+
+    def setUp(self):
+        super().setUp()
+        self.sid = self.hh.db.add_spool(material='PETG', vendor='Polymaker', uid=KNOWN_UID)
+
+    def gate_map(self):
+        cmd = self.last_gcode()
+        return ast.literal_eval(cmd.split('MAP="', 1)[1].split('"', 1)[0])
+
+    def test_push_gate_map_sends_new_spool_attributes(self):
+        self.hh.call_remote('spoolman_push_gate_map', gate_ids=[(3, self.sid)], silent=True)
+        self.assertEqual(self.hh.db.spool_gate(self.sid), 3)
+        attrs = self.gate_map()[3]
+        self.assertEqual(attrs['spool_id'], self.sid)
+        self.assertEqual(attrs['material'], 'PETG')
+        self.assertEqual(attrs['vendor'], 'Polymaker')
+
+    def test_push_gate_map_caches_new_spool_tag(self):
+        self.hh.call_remote('spoolman_push_gate_map', gate_ids=[(3, self.sid)], silent=True)
+        self.assertEqual(self.hh.mmu_server.uid_to_spool_id.get(KNOWN_UID), self.sid)
+
+    def test_set_spool_gate_sync_sends_new_spool_attributes(self):
+        self.hh.call_remote('spoolman_set_spool_gate', spool_id=self.sid, gate=2,
+                            sync=True, silent=True)
+        attrs = self.gate_map()[2]
+        self.assertEqual(attrs['spool_id'], self.sid)
+        self.assertEqual(attrs['material'], 'PETG')
+
+
+class TestReadonlyGetFilaments(MoonrakerTestCase):
+    """
+    #1571: spoolman_support: readonly only ever calls spoolman_get_filaments. Straight
+    after a Moonraker restart nothing else has run _initialize_mmu() yet, so the
+    backend was never detected and the gate map update was silently dropped.
+    """
+
+    SPOOLS = (dict(material='PETG', vendor='Polymaker', extruder_temp=240),)
+
+    def test_get_filaments_sends_attributes_before_backend_init(self):
+        self.assertFalse(hasattr(self.hh.mmu_server, 'mmu_backend_present'),
+                         'precondition: nothing has initialized the MMU backend yet')
+        self.hh.call_remote('spoolman_get_filaments', gate_ids=[(0, 1)], silent=True,
+                            refresh=True)
+        cmd = self.last_gcode()
+        self.assertIsNotNone(cmd, 'get_filaments must send the gate map update')
+        attrs = ast.literal_eval(cmd.split('MAP="', 1)[1].split('"', 1)[0])[0]
+        self.assertEqual(attrs['spool_id'], 1)
+        self.assertEqual(attrs['material'], 'PETG')
+        self.assertEqual(attrs['vendor'], 'Polymaker')
+        self.assertEqual(attrs['temp'], 240)
+
+    def test_unknown_spool_is_reported_not_sent_as_a_map(self):
+        self.hh.call_remote('spoolman_get_filaments', gate_ids=[(0, 99)], silent=True,
+                            refresh=True)
+        self.assertIsNone(self.last_gcode(), 'a spool Spoolman does not have has no map entry')
+        self.assertIn('SpoolId 99 not found', self.last_gcode('MMU_LOG'))
+
+
+class TestSpoolWeight(MoonrakerTestCase):
+    """
+    #856: the spool's remaining and full weight travel to Happy Hare in the gate map,
+    so espooler power can follow how full the spool is.
+    """
+
+    SPOOLS = (dict(material='PLA', remaining_weight=400, initial_weight=1000),)
+
+    def test_gate_map_carries_spool_weights(self):
+        self.hh.call_remote('spoolman_push_gate_map', gate_ids=[(1, 1)], silent=True)
+        cmd = self.last_gcode()
+        attrs = ast.literal_eval(cmd.split('MAP="', 1)[1].split('"', 1)[0])[1]
+        self.assertEqual(attrs['remaining_weight'], 400)
+        self.assertEqual(attrs['initial_weight'], 1000)
 
 
 class TestSetSpoolUid(MoonrakerTestCase):
@@ -662,6 +826,138 @@ class TestSetSpoolUid(MoonrakerTestCase):
         result = self.hh.call_remote('spoolman_set_spool_uid', spool_id=999,
                                      uid='11223344', append=True, silent=True)
         self.assertFalse(result)
+
+
+class TestSlicerDetection(unittest.TestCase):
+    """parse_gcode_file only extracts tools/colours for slicers it recognises."""
+
+    BODY = (
+        "; filament_colour = #FF0000;#00FF00\n"
+        "; filament_type = PLA;PETG\n"
+        "T0\n"
+        "G1 X10 Y20 E1\n"
+        "T1\n"
+        "G1 X30 Y40 E1\n"
+    )
+
+    def setUp(self):
+        self.mod = install_component_stubs()
+        fd, self.path = tempfile.mkstemp(suffix='.gcode')
+        os.close(fd)
+
+    def tearDown(self):
+        os.remove(self.path)
+
+    def parse(self, header):
+        with open(self.path, 'w') as f:
+            f.write(header + "\n" + self.BODY)
+        result = self.mod.parse_gcode_file(self.path)
+        tools_used, colors, slicer = result[1], result[3], result[8]
+        return tools_used, colors, slicer
+
+    def test_creality_print_is_handled_as_orcaslicer(self):
+        tools_used, colors, slicer = self.parse(
+            "; generated by Creality_Print V7.1.0.4414 on 2025-07-01 at 12:00:00")
+        self.assertEqual(slicer, 'OrcaSlicer')
+        self.assertEqual(tools_used, [0, 1])
+        self.assertEqual(colors, ['FF0000', '00FF00'])
+
+    def test_existing_slicers_still_detected(self):
+        headers = {
+            'PrusaSlicer': "; generated by PrusaSlicer 2.7.1+linux-x64 on 2024-01-01 at 12:00:00 UTC",
+            'SuperSlicer': "; generated by SuperSlicer 2.5.59 on 2024-01-01 at 12:00:00 UTC",
+            'OrcaSlicer': "; generated by OrcaSlicer 2.3.0 on 2025-01-01 at 12:00:00",
+            'BambuStudio': "; BambuStudio 01.09.07.52",
+        }
+        for expected, header in headers.items():
+            with self.subTest(slicer=expected):
+                tools_used, _, slicer = self.parse(header)
+                self.assertEqual(slicer, expected)
+                self.assertEqual(tools_used, [0, 1])
+
+
+# Mirrors Moonraker's file_manager/metadata.py: main() extracts a .ufp (removing it)
+# before requiring the .gcode to exist, and extract_ufp() exits if the .ufp is gone
+METADATA_STUB = textwrap.dedent('''
+    import json, logging, os, shutil, sys, tempfile, zipfile
+    logger = logging.getLogger("metadata")
+    UFP_MODEL_PATH = "/3D/model.gcode"
+
+    def extract_ufp(ufp_path, dest_path):
+        if not os.path.isfile(ufp_path):
+            logger.info(f"UFP file Not Found: {ufp_path}")
+            sys.exit(-1)
+        with tempfile.TemporaryDirectory() as tmp_dir_name:
+            with zipfile.ZipFile(ufp_path) as zf:
+                tmp_model_path = zf.extract(UFP_MODEL_PATH, path=tmp_dir_name)
+            shutil.move(tmp_model_path, dest_path)
+        os.remove(ufp_path)
+
+    def main(config):
+        file_path = os.path.join(config["gcode_dir"], config["filename"])
+        ufp = config.get("ufp_path")
+        if ufp is not None:
+            extract_ufp(ufp, file_path)
+        if not os.path.isfile(file_path):
+            logger.info(f"File Not Found: {file_path}")
+            sys.exit(-1)
+        sys.stdout.write(json.dumps({"file": config["filename"], "metadata": {"size": os.path.getsize(file_path)}}))
+''')
+
+
+class TestMetadataScript(unittest.TestCase):
+    """Runs mmu_server.py as Moonraker's metadata script, the way file_manager invokes it."""
+
+    GCODE = (
+        "; generated by PrusaSlicer 2.7.1+linux-x64 on 2024-01-01 at 12:00:00 UTC\n"
+        "PRINT_START TOOLS=!referenced_tools!\n"
+        "T0\n"
+        "G1 X10 Y20 E1\n"
+        "T1\n"
+        "G1 X30 Y40 E1\n"
+    )
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        comp_dir = os.path.join(self.root, 'components')
+        os.makedirs(os.path.join(comp_dir, 'file_manager'))
+        self.script = os.path.join(comp_dir, 'mmu_server.py')
+        shutil.copy(os.path.join(REPO_ROOT, 'components', 'mmu_server.py'), self.script)
+        with open(os.path.join(comp_dir, 'file_manager', 'metadata.py'), 'w') as f:
+            f.write(METADATA_STUB)
+        self.gcode_dir = os.path.join(self.root, 'gcodes')
+        os.makedirs(self.gcode_dir)
+
+    def tearDown(self):
+        shutil.rmtree(self.root)
+
+    def run_script(self, filename, ufp_path=None):
+        cfg = os.path.join(self.root, 'md_cfg.json')
+        with open(cfg, 'w') as f:
+            json.dump({'filename': filename, 'gcode_dir': self.gcode_dir,
+                       'check_objects': False, 'ufp_path': ufp_path, 'processors': []}, f)
+        return subprocess.run([sys.executable, self.script, '-c', cfg, '-m', '-n'],
+                              capture_output=True, text=True, timeout=60)
+
+    def assert_processed(self, result, filename):
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)['file'], filename)
+        with open(os.path.join(self.gcode_dir, filename)) as f:
+            content = f.read()
+        self.assertTrue(content.startswith('; processed by HappyHare'))
+        self.assertIn('PRINT_START TOOLS=0,1', content)
+
+    def test_plain_gcode_upload(self):
+        with open(os.path.join(self.gcode_dir, 'part.gcode'), 'w') as f:
+            f.write(self.GCODE)
+        self.assert_processed(self.run_script('part.gcode'), 'part.gcode')
+
+    def test_ufp_upload_is_extracted_before_preprocessing(self):
+        ufp = os.path.join(self.gcode_dir, 'part.ufp')
+        with zipfile.ZipFile(ufp, 'w') as zf:
+            zf.writestr('/3D/model.gcode', self.GCODE)
+        self.assert_processed(self.run_script('part.gcode', ufp_path=ufp), 'part.gcode')
+        self.assertFalse(os.path.exists(ufp))
 
 
 if __name__ == '__main__':

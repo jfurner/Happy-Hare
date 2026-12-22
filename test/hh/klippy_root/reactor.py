@@ -23,6 +23,7 @@
 
 import time as _wall
 
+import logging
 import greenlet
 
 _NOW = 0.
@@ -249,10 +250,15 @@ class VirtualReactor:
     def _sys_pause(self, waketime):
         """
         pause() outside a running dispatch. Real Klipper time.sleep()s here; we jump
-        the virtual clock instead so a pause during config load or bootup is free.
+        the virtual clock instead so a pause during config load or bootup is free, unless
+        the simulator has asked to spend the time itself (sys_pause_hook).
         """
         if waketime > self._now and waketime < self.NEVER:
-            self._now = waketime
+            # The simulator runs the clock through the pause, so timers fire as they fall due
+            hook = getattr(self, 'sys_pause_hook', None)
+            if hook is not None:
+                hook(waketime - self._now)
+            self._now = max(self._now, waketime)
         return self._now
 
     def pause(self, waketime):
@@ -443,6 +449,8 @@ class VirtualReactor:
         finally:
             self._process = False
             self._g_dispatch = None
+            # finalize() only needs the parked ones
+            self._all_greenlets = [x for x in self._all_greenlets if not x.dead]
         if self._pending_error is not None:
             error, self._pending_error = self._pending_error, None
             raise error
@@ -461,7 +469,18 @@ class VirtualReactor:
                              'of virtual time' % (timeout,))
 
     def finalize(self):
+        # As Klipper does. A suspended greenlet's frames are invisible to the cycle collector,
+        # so one left parked would keep the whole printer alive for the rest of the process
         self._process = False
+        self._g_dispatch = None
+        self._greenlets = []
+        for g in self._all_greenlets:
+            try:
+                g.throw()
+            except Exception:
+                logging.exception('reactor finalize greenlet terminate')
+        self._all_greenlets = []
+        self._timers = []
 
 
 # Klipper's module exposes SelectReactor / EPollReactor; HH only ever receives the

@@ -1,15 +1,27 @@
-# klippy/extras/mmu_nfc_reader.py
+# Happy Hare MMU Software
+# RFID/NFC reader chip driver
 #
-# mmu_nfc_reader — standalone RFID/NFC reader chip driver for Happy Hare
-# Version 1.1.0
-# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2022-2026  moggieuk#6538 (discord)
+#                          moggieuk@hotmail.com
 #
-# Extracted from a larger NFC gate-management extension. This module keeps
-# only the hardware layer: it builds the configured reader chip driver
-# (PN532 / PN5180 / PN7160 / RC522) from config and exposes read_tag/read_target as
-# both a Python API (for other extras) and GCode commands (for macros).
-# It deliberately does not do lane state machines, Spoolman lookups, LED
-# effects, or scan-jog motion — those live in your macros if you want them.
+# Original NFC gate reader extension
+# Copyright (C) 2026  WoodWorker
+#
+# Goal: Build the configured reader chip driver (PN532 / PN5180 / PN7160 / RC522)
+#       from config and expose read_tag/read_target as both a Python API (for other
+#       extras) and GCode commands (for macros)
+#
+# Extracted from a larger NFC gate-management extension, this module keeps only
+# the hardware layer. It deliberately does not do lane state machines, Spoolman
+# lookups, LED effects, or scan-jog motion — those live in your macros if you
+# want them.
+#
+# (\_/)
+# ( *,*)
+# (")_(") Happy Hare Ready
+#
+# This file may be distributed under the terms of the GNU GPLv3 license, or
+# (at your option) any later version.
 #
 # Config
 # ──────
@@ -44,12 +56,17 @@
 #   #i2c_mcu: mcu                   # which MCU owns the bus (default 'mcu')
 #   #i2c_bus:
 #   #i2c_speed: 100000              # Klipper rejects anything below 100000
+#                                   # With MCU firmware new enough for i2c_transfer, an I2C
+#                                   # NACK takes the reader offline instead of the MCU. A
+#                                   # pn532 on older firmware (or Kalico) warns at startup
 #   #ven_pin: mcu:PG13              # pn7160 only, optional hardware enable/reset
-#   #irq_pin: mcu:PG14              # pn7160 only, optional - recommended for tag homing.
-#                                   # Wired, the presence probe asks the IRQ line and costs
-#                                   # no bus traffic at all; without it the probe reads on
-#                                   # spec once per tick, which works but needs a Klipper
-#                                   # new enough to report an I2C NACK
+#   #irq_pin: mcu:PG14              # pn7160 only, recommended for tag homing. Wired, the
+#                                   # presence probe asks the IRQ line and costs no bus
+#                                   # traffic at all; without it every read is on spec,
+#                                   # which needs MCU firmware with i2c_transfer to report
+#                                   # an I2C NACK. On Kalico irq_pin is required, and the
+#                                   # reader refuses to start without it; with it, it
+#                                   # warns at startup that an I2C fault stops the MCU
 #
 # Transport selection - 'interface'
 # ─────────────────────────────────
@@ -66,7 +83,7 @@
 #
 # PN532 over HSU/UART - pn532 + interface: uart
 # ─────────────────────────────────────────────
-# HSU is the PN532's UART mode, reached over a USB-serial adapter on the host:
+# HSU is the PN532's UART mode, reached over a host adapter or MCU UART bridge:
 #
 # [mmu_nfc_reader gate0]
 #   reader_type: pn532
@@ -79,18 +96,40 @@
 # A0/A1). Wire adapter TX->PN532 RX, RX->TX, plus GND and 3V3/5V per your board.
 #
 # Notes:
-#   - This is the ONE transport that does not go through the MCU. The klippy process
-#     opens the serial port itself, so the reader plugs into the host (Pi), not into
-#     an MMU/toolhead board. Everything else here is driven over I2C/SPI by an MCU.
+#   - With serial, klippy opens the host device itself. With uart_mcu (below),
+#     the MCU forwards bytes over its existing CAN or native USB connection.
 #   - Use the /dev/serial/by-id/ path. /dev/ttyUSB0 is not stable across reboots or
 #     replugs, and swapping with another adapter is a confusing failure.
 #   - One reader per port, exclusively - two readers on one tty would interleave
-#     frames on a single stream. So UART suits ONE shared reader, or a small number
-#     of gates with an adapter each; software I2C (below) is the answer for a
-#     reader-per-gate build.
+#     frames on a single stream. Each host reader needs its own serial adapter;
+#     an MCU bridge provides independent UART channels instead.
 #   - A missing or unplugged adapter does not stop klippy from starting: the port
 #     opens during reader init, and the reader is simply reported not alive. Replug
 #     and run MMU_RFID_INIT to recover.
+#
+# PN532 on an RFID-UART-HUB MCU bridge
+# ----------------------------------
+# Define [mcu rfid] in your printer configuration, using canbus_uuid plus
+# canbus_interface, or serial for the HUB's native USB connection. It needs the
+# PN532 UART bridge protocol-1 firmware with RX push and 40-byte fragments:
+# https://github.com/jacksky6/klipper/tree/pn532-uart-bridge
+# Ordinary Klipper MCU firmware does not provide these UART bridge commands.
+#
+# [mmu_nfc_reader gate0]
+#   reader_type: pn532
+#   interface: uart
+#   uart_mcu: rfid
+#   uart_channel: 0                 # connector 1; connectors 1..4 use channels 0..3
+#
+# serial and uart_mcu are mutually exclusive. MCU UART is fixed at 115200 baud.
+# Each (MCU, channel) belongs to one reader object, even across MMU units. For a
+# shared/paired reader, reference that reader's name in nfc_reader/nfc_readers;
+# do not define its port twice. Different HUBs can reuse the same channel number.
+# No [pn532_uart ...] or [pn532_uart_test] sections/plugins are needed by HH.
+# Remove diagnostic definitions using these ports before enabling HH readers.
+# All NFC scheduling, gain selection and card parsing use the existing HH paths.
+# UART errors take the reader offline until MMU_RFID_INIT; loss of the HUB MCU
+# itself still follows Klipper's normal MCU shutdown behavior.
 #
 # Software (bit-banged) I2C - pn532/pn7160
 # ────────────────────────────────────────
@@ -274,6 +313,7 @@ class MmuNfcReader:
                                                    interface=self.interface)
 
         self.alive = False
+        self.startup_warnings = []   # Driver warnings from the last init(), for the console
         self.last_uid = None
         self.last_target_info = None
         self.present = False
@@ -337,7 +377,10 @@ class MmuNfcReader:
         self.last_uid = None
         self.last_target_info = None
         self.present = False
+        self.startup_warnings = []
         self.reader.init()
+        # Drivers without the attribute (SPI, UART) have nothing to report
+        self.startup_warnings = list(getattr(self.reader, 'startup_warnings', None) or [])
         self._apply_rx_gain()
         self.alive = bool(self.reader.is_alive())
         return self.alive
@@ -352,6 +395,17 @@ class MmuNfcReader:
             reader_log.warning(
                 "[mmu_nfc_reader %s] rx_gain=%ddB was not applied by %s",
                 self.name, self.rx_gain, self.reader_type)
+
+
+    def get_rx_gain(self):
+        """Return live PN532 gain separately from the configured startup value."""
+        if self.reader_type != 'pn532':
+            raise RuntimeError('Receiver gain query is only supported for PN532 readers')
+        if not self.alive:
+            raise RuntimeError('Reader is not initialized; use MMU_NFC ... INIT=1 first')
+        register, actual = self.reader.get_rx_gain()
+        return dict(reader=self.name, register=register,
+                    actual_db=actual, configured_db=self.rx_gain)
 
 
     def read(self, timeout=0.5):
@@ -516,7 +570,7 @@ class MmuNfcReader:
 
         Returns (uid, metadata): metadata is the parsed tag dict (material,
         color_hex, brand, weight_g, temps, tag_format, ...) from
-        tag_parser, or None if the tag carries no recognised rich data
+        tag_parser, or None if the tag carries no recognized rich data
         or the driver can't do structured reads. Updates last_uid/present.
 
         The UID is banked (and returned) BEFORE any metadata work, so a deep read
@@ -759,6 +813,13 @@ class MmuNfcReader:
             gcmd.respond_info("mmu_nfc_reader %s: init error: %s" % (self.name, e))
             return
         gcmd.respond_info("mmu_nfc_reader %s: %s %s" % (self.name, self.reader_type, "OK" if alive else "not responding"))
+        mmu = getattr(getattr(self.mmu_unit, 'mmu_machine', None), 'mmu_controller', None)
+        for warning in self.startup_warnings:
+            msg = "NFC: reader '%s': %s" % (self.name, warning)
+            if mmu is not None:
+                (mmu.log_debug if mmu.p.suppress_klipper_warnings else mmu.log_warning)(msg)
+            else:
+                gcmd.respond_info(msg)
 
 
     def _do_read(self, gcmd):

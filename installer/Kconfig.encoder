@@ -1,16 +1,38 @@
 # Responsible for setting:
 #   MMU_HAS_ENCODER
+#   MMU_HAS_ANALOG_ENCODER
+#   MMU_HAS_PER_GATE_ENCODERS
 #
 # Encoder parameter tokens which must be inside if MMU_HAS_ENCODER clause in cfg templates:
 #   MMU_SHARED_ENCODER
 #   PARAM_ENCODER_NAME
 #   PARAM_ENCODER_RESOLUTION
 #   PARAM_GATE_ENDSTOP_TO_ENCODER
+#   PARAM_ENCODER_MOVE_STEP_SIZE
 #   PIN_ENCODER (duplicate with pins)
+#   PARAM_BOWDEN_PRE_UNLOAD_TEST
+#   PARAM_BOWDEN_PRE_UNLOAD_ERROR_TOLERANCE
+#   PARAM_ENCODER_MOVE_VALIDATION
 #   PARAM_BOWDEN_APPLY_CORRECTION
 #   PARAM_BOWDEN_ALLOWABLE_ENCODER_DELTA
-#   PARAM_BOWDEN_PRE_UNLOAD_TEST
-#   PARAM_ENCODER_MOVE_VALIDATION
+#   PARAM_BOWDEN_MOVE_ERROR_TOLERANCE
+#   PARAM_BOWDEN_MOVE_CHUNK
+#   PARAM_TOOLHEAD_MOVE_ERROR_TOLERANCE
+#   PARAM_TOOLHEAD_POST_LOAD_TIGHTEN
+#   PARAM_REGISTER_AS_SENSOR (if !MMU_SHARED_ENCODER)
+#   PARAM_ENCODER_DESIRED_HEADROOM (if !MMU_SHARED_ENCODER)
+#   PARAM_ENCODER_AVERAGE_SAMPLES (if !MMU_SHARED_ENCODER)
+#   PARAM_ENCODER_FLOWRATE_SAMPLES (if !MMU_SHARED_ENCODER)
+#   PARAM_ENCODER_NO_MOVEMENT_SAMPLES (if !MMU_SHARED_ENCODER)
+#
+# With MMU_HAS_PER_GATE_ENCODERS (and !MMU_SHARED_ENCODER) one per gate replaces the unit's name,
+# type, pin and resolution:
+#   PARAM_ENCODER_<gate>
+#   PARAM_ENCODER_ANALOG_<gate>
+#   PIN_ENCODER_<gate> / PIN_ENCODER_ANALOG_<gate>
+#   PARAM_ENCODER_ANALOG_HIGH_<gate> / PARAM_ENCODER_ANALOG_LOW_<gate>
+#   PARAM_ENCODER_RESOLUTION_<gate>
+#   PARAM_GATE_POST_ENCODER_CLEARANCE (for the unit)
 #
 # Can be disabled and forced off with:
 #   select UNSELECT_MMU_HAS_ENCODER
@@ -42,30 +64,76 @@ if MMU_HAS_ENCODER
   menu "Encoder config"
 
     config MMU_SHARED_ENCODER
-      depends on MULTI_UNIT
-      bool "Shared with existing unit?"
+      bool "Use shared encoder?"
       default n
+      help
+        Select if this unit uses an encoder it doesn't define: one owned by
+        another unit, or a [mmu_encoder ...] section in your own config. A shared
+        encoder must see the filament from each MMU, so this is not common.
 
+    config MMU_HAS_PER_GATE_ENCODERS
+      prompt "Per-gate encoders?" if !MMU_SHARED_ENCODER
+      help
+        Most designs have one encoder that every gate's filament passes.
+        Select if each gate has its own, e.g. a wheel sensor in every lane.
+        Each gate then gets a menu for its encoder's name, type and pin.
+
+    config PARAM_ENCODER_NAME
+      string "$(pad,36,Encoder name)" if !MMU_SHARED_ENCODER && !MMU_HAS_PER_GATE_ENCODERS
+      validator "$(object_name_validator)"
+      help
+        The Klipper object name of this unit's encoder: [mmu_encoder [[B]][[VALUE:PARAM_ENCODER_NAME]][[/B]]].
+        Another unit can share it by this name.
+        Use lowercase letters, digits, "_" and "-", starting with a letter.
+
+    config PARAM_ENCODER_NAME
+      string "$(pad,36,Shared encoder object name)" if MMU_SHARED_ENCODER
+      # A sharer's saved name, unless it is older installs' placeholder
+      default "$(saved-config-value,PARAM_ENCODER_NAME)" if MMU_SHARED_ENCODER && "$(saved-config-value,MMU_SHARED_ENCODER)" = "y" && \
+        "$(saved-config-value,PARAM_ENCODER_NAME)" != "-specify name-"
+      default "" if MMU_SHARED_ENCODER
+      default UNIT_NAME
+      help
+        The name of the encoder this unit uses: [mmu_encoder [[B]][[VALUE:PARAM_ENCODER_NAME]][[/B]]].
+        Either another unit's "Encoder name" or a section in your own config.
+        This unit renders no [mmu_encoder] section of its own.
+
+    comment "Known shared encoders: $(first-nonempty,$(owner-names,encoder),none)" if MMU_SHARED_ENCODER
+      dim
+
+    # The shared name is another unit's own encoder
+    config SHARED_ENCODER_FOUND
+      bool
+      @repeat var=i min=0 max=$(owner-max,encoder)@
+      default y if MMU_SHARED_ENCODER && "$(owner-name,encoder,$(i))" != "" && PARAM_ENCODER_NAME = "$(owner-name,encoder,$(i))"
+      @endrepeat@
+
+    comment "No other unit owns this encoder: define it in your own config" if \
+        MMU_SHARED_ENCODER && !SHARED_ENCODER_FOUND && PARAM_ENCODER_NAME != ""
+      dim
+
+    # A shared encoder's input type belongs to its owner, not this unit's hidden choice.
     if MMU_SHARED_ENCODER
-      config PARAM_ENCODER_NAME
-        prompt "Shared encoder name             "
-        default "-specify name-"
-        help
-          Enter the name of shared encoder. A shared encoder must be see the filament from
-          each MMU and thus is not a common setup.
-
-          If this is the second mmu unit it is likely that the name of the existing encoder
-          is 'unit0' (default name)
+      shared_kind     := encoder
+      shared_name_sym := PARAM_ENCODER_NAME
+      shared_export   := MMU_HAS_ANALOG_ENCODER
+      source "components/Kconfig.shared_export"
     endif
 
-    if !MMU_SHARED_ENCODER
-      config PARAM_ENCODER_NAME
-        string "Encoder name"
-        default UNIT_NAME
-        help
-          The name of the klipper object for this encoder. Unless it is going to be shared
-          across multiple MMU units it is recommended to use the unit name.
+    config MMU_HAS_ANALOG_ENCODER
+      bool "Shared encoder uses analog input?" if MMU_SHARED_ENCODER && !SHARED_ENCODER_FOUND
+      @repeat var=i min=0 max=$(max_gate)@
+      default y if !MMU_SHARED_ENCODER && MMU_HAS_PER_GATE_ENCODERS && PARAM_NUM_GATES > $(i) && CHOICE_ENCODER_TYPE_ANALOG_$(i)
+      @endrepeat@
+      default y if !MMU_SHARED_ENCODER && CHOICE_ENCODER_TYPE_ANALOG
+      default n
+      help
+        For an encoder defined in your own config, select this if its section uses
+        analog_pin instead of encoder_pin. Another unit's encoder supplies this
+        capability automatically. Analog encoders default to no movement validation
+        or encoder homing; either can still be selected explicitly.
 
+    if !MMU_SHARED_ENCODER && !MMU_HAS_PER_GATE_ENCODERS
       choice CHOICE_ENCODER_TYPE
         prompt "Type"
         default CHOICE_ENCODER_TYPE_BINKY_12
@@ -94,10 +162,48 @@ if MMU_HAS_ENCODER
             (this was the one fitted to ERCF v1.1)
 
         config CHOICE_ENCODER_TYPE_OTHER
-          bool "Other"
+          bool "Other digital encoder"
           help
             Select for any other encoder and ensure you set the resolution correctly.
+
+        config CHOICE_ENCODER_TYPE_ANALOG
+          bool "Analog encoder"
+          help
+            An ADC pin instead of an encoder pin, for a sensor whose reading swings
+            as the filament moves (e.g. a Hall sensor on a magnet wheel). Sampled on
+            the host: for coarse sensors (several mm per pulse) only, and not for
+            encoder homing or move validation. A fine encoder needs a digital pin.
       endchoice
+
+      config PIN_ENCODER
+        prompt "$(pad,36,Encoder pin)" if !CHOICE_ENCODER_TYPE_ANALOG
+        validator "$(pin_validator)"
+        help
+          $(pin_help)
+
+      if CHOICE_ENCODER_TYPE_ANALOG
+        config PIN_ENCODER_ANALOG
+          prompt "$(pad,36,Encoder analog pin)"
+          validator "$(pin_validator)"
+          help
+            $(pin_help)
+
+        config PARAM_ENCODER_ANALOG_HIGH
+          float "$(pad,36,Analog high threshold)"
+          default 0.72
+          help
+            analog_high: a pulse is counted when the reading rises past this
+            (fraction of the ADC's full scale, 0-1). Set it between the middle
+            and the top of the reading's range as the wheel turns.
+
+        config PARAM_ENCODER_ANALOG_LOW
+          float "$(pad,36,Analog low threshold)"
+          default 0.58
+          help
+            analog_low: a pulse is counted when the reading falls past this
+            (fraction of full scale). Must be below the high threshold: the gap
+            between them keeps noise from counting.
+      endif
 
       config PARAM_ENCODER_RESOLUTION
         help
@@ -106,75 +212,344 @@ if MMU_HAS_ENCODER
           only used as an initial value and it overridden by calibration.
 
           (defaults are based on a 23.5mm rotation distance BMG gear)
-        float "Uncalibrated encoder resolution "
+        float "$(pad,36,Uncalibrated encoder resolution)"
         default 0.7059 if CHOICE_ENCODER_TYPE_TCRT5000
         default 0.979  if CHOICE_ENCODER_TYPE_BINKY_12
         default 1.175  if CHOICE_ENCODER_TYPE_BINKY_10
         default 1.469  if CHOICE_ENCODER_TYPE_BINKY_8
         default 1.0    if CHOICE_ENCODER_TYPE_OTHER
+        default 5.0    if CHOICE_ENCODER_TYPE_ANALOG
         default 1.0
-
-      config PARAM_GATE_ENDSTOP_TO_ENCODER
-        float "Gate endstop to encoder distance"
-        default 10 if MMU_HAS_SENSOR_SHARED_EXIT || MMU_HAS_SENSOR_EXIT
-        default 0
-        help
-          The distance from the gate endstop to when the encoder "sees" the filament.
-          If the gate endstop is the encoder then this is ignored, however, if using
-          a shared_exit endstop we need to know how much of the movement is not
-          seen by the encoder. If this is not set the encoder will always measure
-          less that the actual movement.
-
-      config PIN_ENCODER
-        prompt "Encoder pin                     "
-
-      config PARAM_REGISTER_AS_SENSOR
-        boolint "Register as virtual switch sensor"
-        default 1
-        help
-          This controls whether the encoder appears as a (virtual) filament switch
-          sensor in UI's like Mainsail and Fluidd.
-          Note that it is always available as an sensor/endstop. This controls
-          just the visibility in UI's
 
     endif
 
-    comment "_"
-    comment "_Bowden movement"
+    # --------------------------------------
+    # Per-gate encoders: one menu per gate grouping
+    # all of that gate's settings
+    # --------------------------------------
 
-    config PARAM_BOWDEN_APPLY_CORRECTION
-      boolint "Apply bowden correction moves?"
+    # One column for every per-gate prompt, so gates 10 and 11 line up with the rest
+    encoder_gate_pad := 32
+
+    if !MMU_SHARED_ENCODER && MMU_HAS_PER_GATE_ENCODERS
+      @repeat var=i min=0 max=$(max_gate)@
+        if PARAM_NUM_GATES > $(i)
+          menu "Gate $(i) encoder"
+
+            config PARAM_ENCODER_$(i)
+              string "$(pad,$(encoder_gate_pad),Gate $(i) encoder name)"
+              default "$(UNIT_NAME)_encoder$(i)"
+              validator "$(object_name_validator)"
+              help
+                The Klipper object name of this gate's encoder:
+                [mmu_encoder [[B]][[VALUE:PARAM_ENCODER_$(i)]][[/B]]].
+                Give two gates the same name if they share one encoder: it is
+                then set up by the first of those gates.
+                Use lowercase letters, digits, "_" and "-", starting with a letter.
+
+            # Named as an earlier gate's: that gate's menu sets the encoder up
+            config ENCODER_GATE_SHARES_$(i)
+              bool
+              @repeat var=j min=0 max=$(max_gate)@
+              default y if $(j) < $(i) && PARAM_ENCODER_$(i) = PARAM_ENCODER_$(j)
+              @endrepeat@
+              default n
+
+            comment "Shares an earlier gate's encoder, which that gate's menu sets up" if ENCODER_GATE_SHARES_$(i)
+              dim
+
+            choice CHOICE_ENCODER_TYPE_$(i)
+              prompt "$(pad,$(encoder_gate_pad),Gate $(i) encoder type)" if !ENCODER_GATE_SHARES_$(i)
+              default CHOICE_ENCODER_TYPE_BINKY_12_$(i)
+              help
+                Select the base of the encoder design. This will set the default resolution.
+
+              config CHOICE_ENCODER_TYPE_BINKY_8_$(i)
+                bool "Binky 8 vane wheel"
+
+              config CHOICE_ENCODER_TYPE_BINKY_10_$(i)
+                bool "Binky 10 vane wheel"
+
+              config CHOICE_ENCODER_TYPE_BINKY_12_$(i)
+                bool "Binky 12 vane wheel"
+
+              config CHOICE_ENCODER_TYPE_TCRT5000_$(i)
+                bool "TCRT 5000 based"
+
+              config CHOICE_ENCODER_TYPE_OTHER_$(i)
+                bool "Other digital encoder"
+                help
+                  Select for any other encoder and ensure you set the resolution correctly.
+
+              config CHOICE_ENCODER_TYPE_ANALOG_$(i)
+                bool "Analog encoder"
+                help
+                  An ADC pin instead of an encoder pin, for a sensor whose reading swings
+                  as the filament moves (e.g. a Hall sensor on a magnet wheel). Sampled on
+                  the host: for coarse sensors (several mm per pulse) only, and not for
+                  encoder homing or move validation. A fine encoder needs a digital pin.
+            endchoice
+
+            config PARAM_ENCODER_ANALOG_$(i)
+              bool
+              default y if CHOICE_ENCODER_TYPE_ANALOG_$(i)
+              default n
+
+            config PIN_ENCODER_$(i)
+              string
+              prompt "$(pad,$(encoder_gate_pad),Gate $(i) encoder pin)" if !CHOICE_ENCODER_TYPE_ANALOG_$(i) && !ENCODER_GATE_SHARES_$(i)
+              validator "$(pin_validator)"
+              help
+                $(pin_help)
+
+            config PIN_ENCODER_ANALOG_$(i)
+              string
+              prompt "$(pad,$(encoder_gate_pad),Gate $(i) encoder analog pin)" if CHOICE_ENCODER_TYPE_ANALOG_$(i) && !ENCODER_GATE_SHARES_$(i)
+              validator "$(pin_validator)"
+              help
+                $(pin_help)
+
+            config PARAM_ENCODER_ANALOG_HIGH_$(i)
+              float
+              prompt "$(pad,$(encoder_gate_pad),Gate $(i) analog high threshold)" if CHOICE_ENCODER_TYPE_ANALOG_$(i) && !ENCODER_GATE_SHARES_$(i)
+              default 0.72
+              help
+                analog_high: a pulse is counted when the reading rises past this
+                (fraction of the ADC's full scale, 0-1). Set it between the middle
+                and the top of the reading's range as the wheel turns.
+
+            config PARAM_ENCODER_ANALOG_LOW_$(i)
+              float
+              prompt "$(pad,$(encoder_gate_pad),Gate $(i) analog low threshold)" if CHOICE_ENCODER_TYPE_ANALOG_$(i) && !ENCODER_GATE_SHARES_$(i)
+              default 0.58
+              help
+                analog_low: a pulse is counted when the reading falls past this
+                (fraction of full scale). Must be below the high threshold: the gap
+                between them keeps noise from counting.
+
+            config PARAM_ENCODER_RESOLUTION_$(i)
+              float
+              prompt "$(pad,$(encoder_gate_pad),Gate $(i) uncalibrated resolution)" if !ENCODER_GATE_SHARES_$(i)
+              default 0.7059 if CHOICE_ENCODER_TYPE_TCRT5000_$(i)
+              default 0.979  if CHOICE_ENCODER_TYPE_BINKY_12_$(i)
+              default 1.175  if CHOICE_ENCODER_TYPE_BINKY_10_$(i)
+              default 1.469  if CHOICE_ENCODER_TYPE_BINKY_8_$(i)
+              default 1.0    if CHOICE_ENCODER_TYPE_OTHER_$(i)
+              default 5.0    if CHOICE_ENCODER_TYPE_ANALOG_$(i)
+              default 1.0
+              help
+                Filament movement (mm) for each sensor pulse. Only an initial value:
+                it is overridden by calibration.
+                (defaults are based on a 23.5mm rotation distance BMG gear)
+
+          endmenu
+        endif
+      @endrepeat@
+    endif
+
+    config PARAM_GATE_POST_ENCODER_CLEARANCE
+      float
+      prompt "$(pad,36,Clear path past each encoder)" if !MMU_SHARED_ENCODER && MMU_HAS_PER_GATE_ENCODERS
       default 0
       help
-        In addition to different bowden loading speeds for buffer and non-buffered filament it is possible to
-        detect missed steps caused by "jerking" on a heavy spool. If bowden correction is enabled Happy Hare
-        will "believe" the encoder reading and make correction moves to bring the filament to within the
-        'bowden_allowable_encoder_delta' of the end of bowden position (this does require a reliable encoder
-        and is not recommended for very high speed loading >350mm/s)
+        The length (mm) of a gate's own path past its encoder, before the gates
+        merge. While one gate is loaded, another can be preloaded or NFC scanned
+        to its encoder only if this covers how far homing and a scan can push
+        the filament. 0 or less means not known, so those are refused while a
+        gate is loaded.
 
-    config PARAM_BOWDEN_ALLOWABLE_ENCODER_DELTA
-      float "Bowden allowable encoder delta"
-      default 20.0
+    config PARAM_GATE_ENDSTOP_TO_ENCODER
+      float "$(pad,36,Gate endstop to encoder distance)"
+      default -50 if MMU_HAS_PER_GATE_ENCODERS && !MMU_SHARED_ENCODER && CHOICE_GATE_HOMING_ENDSTOP_SHARED_EXIT
+      default 10 if MMU_HAS_SENSOR_SHARED_EXIT || MMU_HAS_SENSOR_EXIT
+      default 0
       help
-        How close in mm the correction moves will attempt to get to target
+        The distance from the gate endstop to when the encoder "sees" the filament.
+        If the gate endstop is the encoder then this is ignored, however, if using
+        a shared_exit endstop we need to know how much of the movement is not
+        seen by the encoder. If this is not set the encoder will always measure
+        less that the actual movement. Set on every unit, including one that
+        shares another unit's encoder, because each unit has its own gate endstop.
+        Negative if the encoder is before the endstop, as one per gate has to be.
+
+    config PARAM_ENCODER_MOVE_STEP_SIZE
+      float "$(pad,36,Encoder small move step size)"
+      range 5 25
+      default 15.0
+      help
+        ADVANCED: Length (mm) of the short encoder-checked moves: the bowden
+        pre-unload test, the check for filament left in the extruder gears and
+        each step when unloading back to an encoder gate endstop. A final
+        extruder unload no longer than this skips the encoder check, as does
+        a load once a buffer has confirmed grip. Shorter is quicker but
+        harder for the encoder to see.
+
+    if !MMU_SHARED_ENCODER
+      menu "Advanced"
+
+        config PARAM_ENCODER_DESIRED_HEADROOM
+          float "$(pad,36,Desired headroom)"
+          default 5.0
+          help
+            With automatic FlowGuard detection length, the headroom (mm) the MMU
+            tries to keep: how close the extruder may get to the end of the
+            detection length before the encoder sees movement. If it gets closer
+            the detection length grows; with more to spare it slowly shrinks.
+            Higher means fewer false clog/runout triggers but slower detection.
+            Also added once at the start of a print to soften early triggers.
+
+        config PARAM_ENCODER_AVERAGE_SAMPLES
+          int "$(pad,36,Average samples)"
+          range 1 1000
+          default 4
+          help
+            With automatic FlowGuard detection length, how gently the detection
+            length is reduced when there is more headroom than "Desired headroom".
+            Each adjustment moves it 1/N of the way to the new measurement, so a
+            higher value shrinks it more slowly. (It always grows straight away
+            when the headroom is too small.)
+
+        config PARAM_ENCODER_FLOWRATE_SAMPLES
+          int "$(pad,36,Flowrate samples)"
+          range 5 1000
+          default 20
+          help
+            How many recent encoder movements the flowrate % (encoder movement
+            vs. extruder movement, shown by MMU_ENCODER and in UIs) is measured
+            over. Higher gives a steadier reading that reacts more slowly to a
+            change. Minimum 5.
+
+        config PARAM_ENCODER_NO_MOVEMENT_SAMPLES
+          int "$(pad,36,No-movement samples)"
+          range 1 1000
+          default 10
+          help
+            The encoder also acts as a virtual sensor/endstop: triggered as soon
+            as it sees movement, released after this many samples with none.
+            The sampling rate is 0.1s, so 10 = 1s of no movement.
+            Lower reports a stop sooner; higher avoids the sensor flickering
+            off during slow or uneven movement.
+
+        config PARAM_REGISTER_AS_SENSOR
+          boolint "Register as virtual switch sensor"
+          default 1
+          help
+            Show the encoder's virtual sensor (see "No-movement samples") as a
+            filament switch sensor in UIs like Mainsail and Fluidd.
+            It works as a sensor/endstop either way: this only controls whether
+            UIs list it.
+
+      endmenu
+    endif
+
+    comment "_"
+    comment "_Encoder safety checks"
 
     config PARAM_BOWDEN_PRE_UNLOAD_TEST
-      boolint "Check for bowden movement before full unload pull?"
+      boolint "Apply pre-unload movement test before full unload?"
       default 1
       help
-        This safety check uses the encoder to verify the filament is free of extruder before the fast bowden
-        movement to reduce possibility of grinding filament. If enabled the trigger can be tuned by setting
-        the "bowden_pre_unload_error_tolerance" which represents the percentage of allowable mismatch between
-        actual movement and that seen by encoder. Setting to 50% tolerance usually works well. Increasing
-        will make test more tolerant and a value of 100% essentially disables error detection.
+        This safety check uses the encoder to verify the filament is free of the
+        extruder before the fast bowden unload, to reduce the possibility of
+        grinding filament. Tune it with "Pre-unload test tolerance %".
         1 to check for bowden movement before full pull (slower), 0 don't check (faster)
+
+    config PARAM_BOWDEN_PRE_UNLOAD_ERROR_TOLERANCE
+      int
+      prompt "$(pad,32,Pre-unload test tolerance %)" if PARAM_BOWDEN_PRE_UNLOAD_TEST
+      range 0 100
+      default 50
+      keep_when_hidden
+      help
+        ADVANCED: How much of the pre-unload test move the encoder may miss
+        before the test fails, as a % of the move. A failure means the filament
+        looks stuck in the extruder, so the fast bowden unload is not attempted.
+        50% usually works well. Raise it if the test fails when the filament is
+        free; 100 effectively disables the test.
 
     config PARAM_ENCODER_MOVE_VALIDATION
       boolint "Use encoder to validate movement distance?"
+      default 0 if MMU_HAS_ANALOG_ENCODER
       default 1
       help
         ADVANCED: Determines if encoder measurement should be used to validate movement distance.
-        Disabling eliminates slight pause between moves but is less safe
+        With a reliable encoder this can help detect loading and unloading issues.
+        Off by default for an analog sensor, whose counts arrive after the move.
+
+    config PARAM_BOWDEN_APPLY_CORRECTION
+      boolint
+      prompt "Apply bowden correction moves?" if PARAM_ENCODER_MOVE_VALIDATION
+      default 0
+      keep_when_hidden
+      help
+        Make correction moves when the fast bowden load falls short, e.g. from
+        missed steps caused by "jerking" on a heavy spool. Happy Hare believes
+        the encoder and moves the filament to within "Bowden allowable encoder
+        delta" of the end of the bowden. Needs a reliable encoder; not
+        recommended for very high speed loading (>350mm/s).
+
+    config PARAM_BOWDEN_ALLOWABLE_ENCODER_DELTA
+      float
+      prompt "$(pad,32,Bowden allowable encoder delta)" if PARAM_ENCODER_MOVE_VALIDATION
+      default 20.0
+      keep_when_hidden
+      help
+        Slippage threshold (mm) for the fast bowden move. When the encoder
+        measures a load or unload short by at least this much, a slippage
+        warning is logged and the move is left out of auto-calibration.
+        With bowden correction on, correction moves try to bring the load
+        within this distance of the target.
+
+    config PARAM_BOWDEN_MOVE_ERROR_TOLERANCE
+      int
+      prompt "$(pad,32,Bowden move error tolerance %)" if PARAM_ENCODER_MOVE_VALIDATION
+      range 0 100
+      default 60
+      keep_when_hidden
+      help
+        ADVANCED: How much of the fast bowden load move the encoder may miss
+        before the load fails, as a % of the move ("filament stuck in the gate").
+        Lower is stricter; 100 effectively turns the check off.
+
+    config PARAM_BOWDEN_MOVE_CHUNK
+      int
+      prompt "$(pad,32,Bowden move chunk)" if PARAM_ENCODER_MOVE_VALIDATION
+      range 0 0 50 2000
+      default 0
+      keep_when_hidden
+      help
+        0 = off. Otherwise the fast bowden move goes in equal chunks of at
+        least this length (mm, 50 or more) and the encoder is checked after
+        each. A chunk short by "Bowden move error tolerance" stops the load
+        or unload with an error, so a snagged filament is not ground for the
+        whole bowden. Each chunk stops briefly, so shorter chunks are slower;
+        longer chunks grind more filament before the error.
+
+    config PARAM_TOOLHEAD_MOVE_ERROR_TOLERANCE
+      int
+      prompt "$(pad,32,Toolhead move error tolerance %)" if PARAM_ENCODER_MOVE_VALIDATION
+      range 0 100
+      default 80
+      keep_when_hidden
+      help
+        ADVANCED: How much of the final extruder load the encoder may miss before
+        the load fails, as a % of the move (unload only warns). Not used when the
+        load homes to a toolhead sensor or a sync-feedback buffer confirms grip.
+        A failure usually means load speed or filament friction is too high:
+        fix those before raising this.
+        Lower is stricter; 100 effectively turns the check off.
+
+    config PARAM_TOOLHEAD_POST_LOAD_TIGHTEN
+      int
+      prompt "$(pad,32,Post-load tighten %)" if PARAM_ENCODER_MOVE_VALIDATION
+      range 0 100
+      default 60
+      keep_when_hidden
+      help
+        After a load, pull the filament back with the gear at 50% current to take
+        up bowden slack that can cause a false encoder clog detection. The pull is
+        this % of the clog detection length, at most 15mm. Only used with encoder
+        flowguard enabled and the gear not synced to the extruder. 0 to disable.
 
   endmenu
 endif

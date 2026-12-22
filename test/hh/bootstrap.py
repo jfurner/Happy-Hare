@@ -8,7 +8,7 @@
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
-import os, shutil, logging, tempfile, contextlib
+import os, re, shutil, logging, tempfile, contextlib
 
 from . import cfg as cfg_mod
 from . import profiles as profiles_mod
@@ -17,6 +17,10 @@ from .root import install
 
 # extras/mmu/mmu_constants.py:69 - bootup is scheduled this far out
 BOOT_DELAY = 2.5
+# Passed as gates_loaded_at: each gate's filament where a preload leaves it
+AT_PRELOAD_PARK = 'preload park'
+# Where a user's push leaves a filament: past the entry switch, short of the gate
+TIP_AT_GATE = -40.0
 
 # What a user's real printer.cfg provides and the HH templates deliberately do not.
 #
@@ -105,8 +109,13 @@ class Session:
 
     def __init__(self, profile='boxturtle', adc_api='new', adc_payload='samples',
                  strict_gcode=False, printer_stub=PRINTER_STUB, virtual_nfc=False,
-                 log_dir=None, klipper_aio=True):
+                 log_dir=None, klipper_aio=True, kalico=False, old_klipper=False,
+                 unregister_step_generator=True, config_edit=None):
         self.klippy = install()
+        # Called with the assembled RawConfigParser before any object is built, to make the
+        # hand edits a user would make to the rendered config (sections the installer has
+        # no menu for)
+        self.config_edit = config_edit
         self.profile = (profile if isinstance(profile, profiles_mod.Profile)
                         else profiles_mod.get(profile))
         self.adc_api = adc_api
@@ -116,8 +125,18 @@ class Session:
         # where SAVE_VARIABLE goes through aio_executor and PAUSES the calling
         # greenlet, and where the klippy:ready dispatch loop runs inside
         # reactor.assert_no_pause(). False models everything before that: a plain
-        # synchronous write and no pause guard. Defaults to the modern behaviour.
+        # synchronous write and no pause guard. Defaults to the modern behavior.
         self.klipper_aio = klipper_aio
+        # Pre-motion_queuing generations (MmuStepper then emulates the module
+        # via MotionQueuingEmulator): kalico adds the is_kalico() marker on top
+        # of old_klipper
+        self.kalico = kalico
+        self.old_klipper = old_klipper
+        # False models a pre-motion_queuing toolhead that predates
+        # unregister_step_generator (Kalico bleeding-edge-v2, mainline before
+        # 8928c394c): the step_generators list and register only
+        self.unregister_step_generator = unregister_step_generator
+        self._orig_chelper_get_ffi = None
         self.strict_gcode = strict_gcode
         self.printer_stub = printer_stub
         # Swap reader chips for model-driven virtual ones instead of scripting the real
@@ -139,6 +158,77 @@ class Session:
         self.moonraker_link = None
         self._booted = False
 
+    # -- pre-motion_queuing generation emulation ----------------------------
+    def _install_pre_motion_queuing(self, printer, kalico_marker=False):
+        """
+        Emulate a Klipper generation without klippy/extras/motion_queuing.py
+        (old mainline; Kalico when kalico_marker is set) before any section
+        loads: the is_kalico() marker object, the motion_queuing module
+        absent, and a pure-Python chelper ffi stand-in for the trapq surface
+        MotionQueuingEmulator uses (real old Klipper / Kalico use the compiled
+        chelper; the harness has no C build - see klippy_root/chelper.py). Step
+        generation itself is not modelled, exactly as in the mainline
+        generation: moves are observed through the same plain-move observer as
+        the fake motion_queuing, and the filament model remains the source of
+        truth.
+        """
+        if kalico_marker:
+            printer.add_object('danger_options', object())
+        printer.harness_missing_modules = {'motion_queuing'}
+        if not self.unregister_step_generator:
+            printer.harness_toolhead_missing = {'unregister_step_generator'}
+        import chelper
+        self._orig_chelper_get_ffi = chelper.get_ffi
+        chelper.get_ffi = lambda: self._pre_motion_queuing_ffi(printer)
+        return self
+
+    def _install_legacy_manual_home(self, printer):
+        """
+        Pre-motion_queuing generations also predate manual_home's probe_pos
+        argument (and its trigger-position return): swap the fake
+        PrinterHoming's for the old signature, so do_homing_move's signature
+        introspection takes the HomingMove-direct path exactly as on those
+        Klipper versions. Must run after the toolhead phase: the homing object is
+        registered by the toolhead module as it loads.
+        """
+        from extras.homing import HomingMove
+        homing = printer.lookup_object('homing')
+
+        def legacy_manual_home(toolhead, endstops, movepos, speed,
+                               triggered, check_triggered):
+            hmove = HomingMove(printer, endstops, toolhead)
+            hmove.homing_move(movepos, speed, probe_pos=False,
+                              triggered=triggered, check_triggered=check_triggered)
+            return movepos
+        homing.manual_home = legacy_manual_home
+        return self
+
+    def _pre_motion_queuing_ffi(self, printer):
+        class _Trapq:
+            def __init__(self):
+                self.moves = []
+        class _Main:
+            def gc(self, obj, free_fn):
+                return obj
+        class _Lib:
+            def trapq_alloc(self):
+                return _Trapq()
+            def trapq_free(self, trapq):
+                pass
+            def trapq_finalize_moves(self, trapq, move_end, clear_time):
+                pass
+            def trapq_append(self, trapq, print_time, accel_t, cruise_t, decel_t,
+                             start_x, start_y, start_z, axis_x, axis_y, axis_z,
+                             start_v, cruise_v, accel):
+                trapq.moves.append(print_time)
+                # Same signed-distance arithmetic as the fake motion_queuing:
+                # plain moves are the only ones that reach trapq_append
+                distance = axis_x * cruise_v * (accel_t + cruise_t)
+                observer = getattr(printer, 'harness_pre_mq_move_observer', None)
+                if observer is not None and distance:
+                    observer(trapq, distance)
+        return _Main(), _Lib()
+
     # -- lifecycle ---------------------------------------------------------
     def __enter__(self):
         self.build()
@@ -154,12 +244,21 @@ class Session:
             self.moonraker.close()
             self.moonraker = self.moonraker_link = None
         try:
+            if self.printer is not None:
+                self.printer.send_event('klippy:disconnect')
+        except Exception:
+            logging.debug('klippy:disconnect handler failed', exc_info=True)
+        try:
             mmu = self.printer.lookup_object('mmu', None) if self.printer else None
             logger = getattr(mmu, 'logger', None) if mmu else None
             if logger is not None and hasattr(logger, 'shutdown'):
                 logger.shutdown()
         except Exception:
             logging.debug('logger shutdown failed', exc_info=True)
+        if self._orig_chelper_get_ffi is not None:
+            import chelper
+            chelper.get_ffi = self._orig_chelper_get_ffi
+            self._orig_chelper_get_ffi = None
         if self.reactor is not None:
             self.reactor.finalize()
         shutil.rmtree(self.tmpdir, ignore_errors=True)
@@ -204,9 +303,16 @@ class Session:
         # stub value would be silently overridden by the real
         # ~/printer_data/config/mmu/mmu_vars.cfg path.
         self.fileconfig.set('save_variables', 'filename', self._mmu_vars_copy())
+        for option, value in (getattr(self.profile, 'parameters', None) or {}).items():
+            self.fileconfig.set('mmu_parameters', option, value)
+        if self.config_edit is not None:
+            self.config_edit(self.fileconfig)
         pconfig = configfile.PrinterConfig(printer)
+        pconfig.status_raw_config = {section: dict(self.fileconfig.items(section))
+                                     for section in self.fileconfig.sections()}
         printer.add_object('configfile', pconfig)
-        self.config = configfile.ConfigWrapper(printer, self.fileconfig, {}, '')
+        pconfig.access_tracking = {}
+        self.config = configfile.ConfigWrapper(printer, self.fileconfig, pconfig.access_tracking, '')
 
         # -- step 3: pins + mcus --------------------------------------------
         import pins as pins_mod
@@ -234,12 +340,14 @@ class Session:
         # Default of None matters - HH's own manually-parsed sections
         # ([mmu_unit], [mmu_sensors], [mmu_parameters], ...) have no load_config
         # module and must be skipped, exactly as in Klipper.
+        if self.kalico or self.old_klipper:
+            self._install_pre_motion_queuing(printer, kalico_marker=self.kalico)
         for section_config in self.config.get_prefix_sections(''):
             section = section_config.get_name()
             if section not in printer.objects:
                 printer.load_object(self.config, section, None)
 
-        # Both of these MUST happen before the readers are initialised: they are
+        # Both of these MUST happen before the readers are initialized: they are
         # constructed during the section loop above, but the chip is only talked to at
         # init, and a failed init is never retried - so doing either later leaves every
         # reader dead for the whole session. Init used to be at klippy:connect; it is now
@@ -288,6 +396,8 @@ class Session:
         import toolhead as toolhead_mod
         from kinematics import extruder as extruder_mod
         toolhead_mod.add_printer_objects(self.config)
+        if self.kalico or self.old_klipper:
+            self._install_legacy_manual_home(self.printer)
         extruder_mod.add_printer_objects(self.config)
         self.printer.send_event('klippy:connect')
         self.apply_initial_sensor_states()
@@ -360,7 +470,7 @@ class Session:
         # derive. Forcing the virtual sensors directly instead leaves them stuck: the
         # proportional sensor only re-evaluates them on a threshold crossing, so a
         # subsequently-fed neutral reading does not clear a hand-set tension flag - which
-        # showed up as EMU reading "tension" at a normalised value of 0.0.
+        # showed up as EMU reading "tension" at a normalized value of 0.0.
         derived = set()
         for name, sensor in self.sensors().items():
             handle = _SensorHandle(self, name, sensor)
@@ -373,7 +483,12 @@ class Session:
             # THIS buffer's own namespace: the loop below would otherwise call set(False)
             # on it, which for a proportional sensor means feeding neutral - overwriting
             # the resting value just fed.
-            derived |= {'%s:%s' % (prefix, SENSOR_TENSION), '%s:%s' % (prefix, SENSOR_COMPRESSION), name}
+            derived.add(name)
+            # Real switches alongside an analog sensor still need their initial state.
+            for suffix, attribute in ((SENSOR_TENSION, 'tension_vsensor'),
+                                      (SENSOR_COMPRESSION, 'compression_vsensor')):
+                if getattr(sensor, attribute, None) is not None:
+                    derived.add('%s:%s' % (prefix, suffix))
 
         for name, sensor in self.sensors().items():
             if name in derived:
@@ -403,9 +518,8 @@ class Session:
         The 1-D filament path model for this machine, created on first use and
         published as printer.harness_filament so the fake HomingMove can find it.
 
-        Sensors it does not own are left alone. Unsupported buffer types remain at the
-        state established by apply_initial_sensor_states; a tension-sprung two-switch
-        buffer is explicitly claimed by the filament model so its state can change.
+        Sensors it does not own are left alone. Configured buffers track physical travel;
+        proportional buffers feed the ADC callback so it owns the virtual switches.
         """
         existing = getattr(self.printer, 'harness_filament', None)
         if existing is not None and layout is None:
@@ -417,7 +531,7 @@ class Session:
         )
 
         def drive_mode(gate):
-            mode = self.mmu.drive(gate).get_sync_mode()
+            mode = self.mmu.drive(model.hh_gate(gate)).get_sync_mode()
             if mode == DRIVE_UNSYNCED:
                 return 'gear'
             if mode == DRIVE_EXTRUDER_ONLY:
@@ -429,10 +543,24 @@ class Session:
         model_layout = dict(getattr(self.profile, 'filament_layout', {}) or {})
         model_layout.update(layout or {})
         model = FilamentPath(self.mmu.num_gates, layout=model_layout)
+        model._extruder_position = lambda gate: model.layout['extruder_entry']
+        model._nozzle_position = lambda gate: (model._extruder_position(gate)
+            + self.mmu.mmu_unit(model.hh_gate(gate)).toolhead_wrapper.p.toolhead_extruder_to_nozzle)
+        model._residual_filament = lambda gate: (
+            self.mmu.mmu_unit(model.hh_gate(gate)).toolhead_wrapper.p.toolhead_residual_filament)
+        toolhead_params = self.mmu.mmu_unit(0).toolhead_wrapper.p
+        if 'extruder' not in model_layout:
+            model.layout['extruder'] = model._extruder_position(0) - toolhead_params.toolhead_entry_to_extruder
+        if 'toolhead' not in model_layout:
+            model.layout['toolhead'] = model._nozzle_position(0) - toolhead_params.toolhead_sensor_to_nozzle
         model.configure_buffers(
             self.mmu.mmu_machine.units,
             selected_gate=lambda: self.mmu.gate_selected,
             drive_mode=drive_mode,
+            gripped=lambda gate: (
+                self.mmu.gate_selected == model.hh_gate(gate)
+                and model.tail[gate] <= model._extruder_position(gate)
+                and model.tip[gate] > model._extruder_position(gate)+1e-6),
         )
         owned = [name for name in self.sensors()
                  if (name not in getattr(self, '_spring_at_rest', set())
@@ -442,10 +570,30 @@ class Session:
         # unit's filament - see FilamentPath.gates_visible_to.
         model.units = {u.name: (u.first_gate, u.num_gates)
                        for u in self.mmu.mmu_machine.units}
+        model.unit_layout = {u.name: u.filament_layout
+                             for u in getattr(self.profile, 'units', None) or ()
+                             if u.filament_layout}
+        def set_buffer_value(name, value):
+            buffer = next(u.buffer for u in self.mmu.mmu_machine.units
+                          if u.buffer is not None and u.buffer.name == name)
+            sensor = buffer.proportional_sensor
+            shaped = abs(value) ** (1. / sensor._gamma)
+            delta = shaped * (sensor._d_pos if value >= 0 else -sensor._d_neg)
+            raw = sensor._neutral_point + (-delta if sensor._reversed else delta)
+            sensor.mcu_adc.feed(raw)
+
+        model._set_buffer_value = set_buffer_value
         model.bind(owned, self._set_sensor_state)
+
+        def gate_selected(gate, prev_gate):
+            if prev_gate == -2 and gate != -2:
+                model.take_out_bypass()
+                model.sync()
+        self.printer.register_event_handler('mmu:gate_selected', gate_selected)
         self.printer.harness_filament = model
         self._install_move_observer()
         if self._encoders():
+            self._encoder_residual = {}
             model.observers.append(self._on_encoder_travel)
         return model
 
@@ -468,6 +616,7 @@ class Session:
         if effects is None:
             effects = self.printer.harness_macro_effects = {}
         effects.setdefault('_MMU_FORM_TIP', self._effect_form_tip)
+        effects.setdefault('_MMU_CUT_TIP', self._effect_cut_tip)
         # Purge moves a lot of filament through the nozzle, none of which this harness models -
         # but it TAKES TIME on a real machine, and a paced session that skips it in an instant
         # reads as if the operation were over when it is not. Time only; no movement.
@@ -475,10 +624,14 @@ class Session:
         # This read-only utility is useful specifically in the interactive console. Run its
         # real Jinja body so it can enumerate the harness's live get_status() dictionaries;
         # ordinary choreography macros remain recorded no-ops.
-        effects.setdefault('MMU_DUMP_VARS', self._effect_dump_vars)
+        effects.setdefault('MMU_DUMP_VARS', self._effect_run_body)
+        # The servo cutter at the MMU is real commands and servo moves hung off the post-unload
+        # hook, so its bodies run too; the hook itself is empty unless an extension is set.
+        for name in ('_MMU_POST_UNLOAD', 'SERVO_CUTTER_ACTION', '_CUTTER_OPEN', '_CUTTER_CLOSE'):
+            effects.setdefault(name, self._effect_run_body)
         return effects
 
-    def _effect_dump_vars(self, macro, gcmd):
+    def _effect_run_body(self, macro, gcmd):
         gcode_macro = self.printer.lookup_object('gcode_macro')
         context = gcode_macro.create_template_context()
         context.update({
@@ -526,16 +679,14 @@ class Session:
 
         WHAT MATTERS IS CONSISTENCY, not matching any particular printer. HH derives park_pos
         from the extruder movement it observes (park_pos = stepper_movement +
-        residual_filament + toolchange_retract), exactly as it would on real hardware - so as
+        residual_filament + retracted_length), exactly as it would on real hardware - so as
         long as the extruder and the filament model move by the SAME amount, HH's conclusion is
         self-consistent with the machine the harness is presenting.
 
         Both halves are done explicitly because the harness macro body does not emit either a
         manual trapq move or a toolhead extrusion for the motion observers to see.
         """
-        vars_macro = self.printer.lookup_object('gcode_macro %s_VARS' % macro.alias, None)
-        variables = dict(getattr(macro, 'variables', {}) or {})
-        variables.update(getattr(vars_macro, 'variables', {}) or {})
+        variables = self._macro_vars(macro)
         distance = (float(variables.get('cooling_tube_position', 0.0) or 0.0)
                     + float(variables.get('cooling_tube_length', 0.0) or 0.0))
         if distance <= 0:
@@ -543,13 +694,7 @@ class Session:
                           macro.alias)
             return
 
-        toolhead = self.printer.lookup_object('toolhead', None)
-        extruder = toolhead.get_extruder() if toolhead is not None else None
-        stepper = getattr(getattr(extruder, 'extruder_stepper', None), 'stepper', None)
-        model = getattr(self.printer, 'harness_filament', None)
-        gate = self.mmu.gate_selected
-        if gate is None or gate < 0:
-            model = None
+        stepper, model, gate = self._extruder_and_filament()
 
         # HOW LONG it takes, so a paced session does not do the whole retract in one instant -
         # it is the first thing an unload does, and it was the last step still finishing
@@ -561,14 +706,89 @@ class Session:
         # (unloading_speed_start put the whole thing at 0.5s). A flat few seconds is the honest
         # answer for a body that does not run.
         for amount in self._spend_macro_time(movement=-distance):
-            if stepper is not None:
-                # Retract: HH reads (initial_mcu_pos - final_mcu_pos) * step_dist
-                # (mmu_filament_movement.py:2541-2559), so BOTH have to move. set_position
-                # alone is not enough - it is mcu-preserving, by design (klippy_root/stepper.py)
-                stepper.set_position([stepper.get_commanded_position() + amount, 0., 0., 0.])
-                stepper.harness_note_motion(amount)
+            self._move_extruder(stepper, amount)
             if model is not None:
-                model.advance(gate, amount, 'tip forming')
+                model.advance(gate, amount, 'tip forming', motor_mode='extruder')
+
+    def _effect_cut_tip(self, macro, gcmd):
+        """
+        Cut the filament as the shipped _MMU_CUT_TIP would, and report where it was cut.
+
+        The extruder and the filament no longer move by the same amount, which is what a cut
+        is. The extruder retracts retract_length then rip_length (the pushback nets to zero);
+        the filament's tip ends up blade_pos + rip_length behind the nozzle, the fragment in
+        front of the blade staying in the hotend. Both start from the retraction already in
+        place, as the macro's effective_retract_length does.
+
+        HH takes the cut position from output_park_pos and refuses a 0 there, so the effect
+        sets it as the macro's SET_GCODE_VARIABLE would.
+        """
+        variables = self._macro_vars(macro)
+        blade_pos = float(variables.get('blade_pos', 0.) or 0.)
+        rip_length = float(variables.get('rip_length', 0.) or 0.)
+        retract_length = float(variables.get('retract_length', 0.) or 0.)
+        park = self.printer.lookup_object('gcode_macro _MMU_PARK', None)
+        already_retracted = (
+            float(self.mmu.mmu_unit().extruder_wrapper.get_status(0)['extruder_filament_remaining'])
+            + float((getattr(park, 'variables', {}) or {}).get('retracted_length', 0.) or 0.))
+        retract = max(retract_length - already_retracted, 0.) + rip_length
+        severed = max(blade_pos - already_retracted, 0.) + rip_length
+        macro.variables = dict(macro.variables, output_park_pos=blade_pos + rip_length)
+
+        stepper, model, gate = self._extruder_and_filament()
+        if model is not None and model._nozzle_position(gate) != float('inf'):
+            # The blade cuts where it physically is, so the tip ends blade_pos + rip_length
+            # behind the nozzle even when HH's idea of the filament position is off (e.g. a
+            # wrong toolhead_entry_to_extruder). Same as above when that idea is right.
+            severed = max(model.tip[gate] - (model._nozzle_position(gate) - blade_pos - rip_length), 0.)
+        if stepper is not None:
+            # Whole steps, as a G1 moves, so HH's measured travel and thus the fragment it
+            # derives do not depend on the stepper's starting phase
+            retract = round(retract / stepper.get_step_dist()) * stepper.get_step_dist()
+        # Record the cut before the modeled net motion. The attached filament
+        # has only the rip left to travel after shortening at the blade.
+        telemetry = self.mmu.movement_telemetry
+        telemetry.state('filament_cut', cutter='toolhead', blade_pos=blade_pos,
+            unit=self.mmu.mmu_unit().name, gate=self.mmu.gate_selected, origin='harness_cut_tip')
+        with telemetry.operation() as operation:
+            operation.start(source='harness_cut_tip', label='Post-cut retraction',
+                unit=self.mmu.mmu_unit().name, gate=self.mmu.gate_selected, motor_mode='extruder',
+                requested_mm=-retract, filament_travel_mm=-rip_length,
+                speed_mm_s=retract / self.MACRO_DURATION,
+                acceleration_mm_s2=None, homing=False, endstop=None)
+            total = max(retract, severed)
+            for amount in self._spend_macro_time(movement=-total):
+                if total:
+                    self._move_extruder(stepper, amount * retract / total)
+                    if model is not None:
+                        model.advance(gate, amount * severed / total, 'tip cutting', motor_mode='extruder')
+            operation.finish(status='completed', actual_mm=-retract)
+
+    def _macro_vars(self, macro):
+        # The variables live on <macro>_VARS, with a fallback to the calling macro
+        vars_macro = self.printer.lookup_object('gcode_macro %s_VARS' % macro.alias, None)
+        variables = dict(getattr(macro, 'variables', {}) or {})
+        variables.update(getattr(vars_macro, 'variables', {}) or {})
+        return variables
+
+    def _extruder_and_filament(self):
+        toolhead = self.printer.lookup_object('toolhead', None)
+        extruder = toolhead.get_extruder() if toolhead is not None else None
+        stepper = getattr(getattr(extruder, 'extruder_stepper', None), 'stepper', None)
+        model = getattr(self.printer, 'harness_filament', None)
+        gate = model.slot(self.mmu.gate_selected) if model is not None else None
+        if gate is None:
+            model = None
+        return stepper, model, gate
+
+    @staticmethod
+    def _move_extruder(stepper, amount):
+        if stepper is None:
+            return
+        # HH reads (initial_mcu_pos - final_mcu_pos) * step_dist
+        # (mmu_filament_movement.py:2541-2559), so BOTH have to move. set_position
+        # alone is not enough - it is mcu-preserving, by design (klippy_root/stepper.py)
+        stepper.harness_note_motion(amount)
 
     def calibrate(self):
         """
@@ -596,7 +816,7 @@ class Session:
         shared gear); a BoxTurtle-style unit is marked calibrated automatically
         (mmu_calibrator.py:91-93), which is why no existing test needed this. The length comes
         from the HARNESS'S OWN filament geometry rather than from config: the model places the
-        gate at 0 and the extruder entry at layout['extruder_entry'], so that distance IS the
+        gate at 0 and the extruder gears at layout['extruder_entry'], so that distance IS the
         bowden length here, and seeding anything else would leave HH's idea of the machine
         disagreeing with the machine.
 
@@ -609,6 +829,7 @@ class Session:
                                               VARS_MMU_BOWDEN_LENGTHS,
                                               VARS_MMU_ENCODER_RESOLUTION,
                                               VARS_MMU_GEAR_ROTATION_DISTANCES,
+                                              VARS_MMU_SELECTOR_ANGLES,
                                               VARS_MMU_SELECTOR_OFFSETS)
 
         model = self.filament()
@@ -634,8 +855,25 @@ class Session:
                     axis.selector.calibrator.mark_calibrated(CALIBRATED_SELECTOR)
                 done['selector_offsets'] = list(offsets)
 
+            angles = self._servo_gate_angles(unit)
+            if angles:
+                unit.calibrator.var_manager.set(VARS_MMU_SELECTOR_ANGLES, angles,
+                                                namespace=unit.name)
+                # Pre-ready, ServoSelector.handle_ready merges the variable over its config and
+                # marks itself calibrated; afterwards it has to be applied here
+                if getattr(unit.calibrator, '_bowden_lengths', None) is not None:
+                    unit.selector.servo_gate_angles = list(angles)
+                    unit.selector._check_calibrated()
+                done['selector_angles'] = list(angles)
+
             if getattr(unit, 'require_bowden_move', False):
-                length = model.layout['extruder_entry'] - model.layout.get('mmu_exit', 0.0)
+                # HH measures it from the gate homing endstop, which on a hub machine (QIDI's
+                # mmu_shared_exit) is well past the gate; one the model does not place falls
+                # back to mmu_exit
+                start = model.position(unit.p.gate_homing_endstop)
+                if start is None:
+                    start = model.layout.get('mmu_exit', 0.0)
+                length = model.layout['extruder_entry'] - start
                 # Pre-ready there is no _bowden_lengths to update yet, so write the variable
                 # and let MmuCalibrator.handle_ready load it (mmu_calibrator.py:70-95).
                 if getattr(unit.calibrator, '_bowden_lengths', None) is None:
@@ -689,6 +927,28 @@ class Session:
                 applied[unit.name] = done
         return applied
 
+    @staticmethod
+    def _servo_gate_angles(unit):
+        """
+        Gate angles for a ServoSelector that ships without a complete set (PicoMMU leaves them
+        blank on purpose: the cam build decides them), else None.
+
+        Spread evenly over the servo's configured range by HH's own generator - the one
+        MMU_CALIBRATE_SERVO_SELECTOR SPACING= uses - so nothing outside the configured limits
+        is invented. Configured angles (MMX's vendor set) are left alone.
+        """
+        selector = getattr(unit, 'selector', None)
+        generate = getattr(selector, '_generate_gate_angles', None)
+        if generate is None:
+            return None
+        configured = list(selector.servo_gate_angles)[:unit.num_gates]
+        if len(configured) == unit.num_gates and -1 not in configured:
+            return None
+        low, high = selector.p.servo_min_angle, selector.p.servo_max_angle
+        spacing = (high - low) / max(unit.num_gates - 1, 1)
+        angles = generate(low, 0, spacing)
+        return angles if isinstance(angles, list) else None
+
     def _encoders(self):
         """(MmuEncoder, MCU_counter) for every encoder on this machine."""
         counters = getattr(self.printer, 'harness_counters', {})
@@ -696,9 +956,9 @@ class Session:
         for name, obj in self.printer.objects.items():
             if not name.startswith('mmu_encoder '):
                 continue
-            counter = counters.get(getattr(obj, 'encoder_pin', None))
-            if counter is None and len(counters) == 1:
-                counter, = counters.values()
+            # MmuEncoder keeps neither its pin nor its counter, only the counter's callback
+            counter = next((counter for counter in counters.values()
+                            if getattr(counter._callback, '__self__', None) is obj), None)
             if counter is not None:
                 out.append((obj, counter))
         return out
@@ -713,16 +973,28 @@ class Session:
         trigger_handler. Poking _counts would leave that sensor permanently clear.
         """
         model = getattr(self.printer, 'harness_filament', None)
-        position = model.layout.get('mmu_encoder') if model else None
-        if position is None:
+        if model is None or 'mmu_encoder' not in model.layout or gate == model.bypass:
             return
-        # A shared encoder sits downstream of the selector, so it only ever sees the
-        # gate currently selected. Happy Hare has no per-gate encoders.
-        if gate != self.mmu.gate_selected:
-            return
+        position = model.landmark('mmu_encoder', gate)
         travel = model.travel_over(position, start_tip, start_tail, delta)
         for encoder, counter in self._encoders():
-            counter.pulse(int(round(travel / encoder.resolution)))
+            unit = self.mmu.mmu_unit(gate)
+            if encoder not in unit.encoders:
+                # Another unit's encoder
+                continue
+            if len(unit.encoders) > 1:
+                # A wheel per gate turns with its own gate's filament, selected or not
+                if unit.encoder_for(gate) is not encoder:
+                    continue
+            elif gate != self.mmu.gate_selected:
+                # A shared encoder sits downstream of the selector, so it only ever sees the
+                # gate currently selected
+                continue
+            # Carry the part-pulse over, or a stream of small extrusion moves never pulses
+            pulses = self._encoder_residual.get(counter, 0.) + travel / encoder.resolution
+            whole = int(round(pulses))
+            self._encoder_residual[counter] = pulses - whole
+            counter.pulse(whole)
 
     def _on_manual_move(self, trapq, distance):
         """
@@ -766,12 +1038,13 @@ class Session:
         if model is None:
             return
         gate = self.mmu.gate_selected
-        if gate is None or gate < 0:
+        if model.slot(gate) is None:
             return
         stepper = self._driving_stepper(gate)
         if stepper is None or getattr(stepper, 'manual_trapq', None) is not trapq:
             return
-        model.advance(gate, distance, 'move')
+        self._note_drive_motion(gate, distance)
+        model.advance(model.slot(gate), distance, 'move')
 
     def _config_rotation_distances(self, unit):
         """
@@ -805,19 +1078,47 @@ class Session:
         if mq is not None:
             mq.move_observer = self._on_manual_move
             mq.toolhead_move_observer = self._on_toolhead_move
+        elif self.kalico or self.old_klipper:
+            # No motion_queuing to hook: the fake ffi's trapq_append consults
+            # this observer instead
+            self.printer.harness_pre_mq_move_observer = self._on_manual_move
         return self
 
+    def _note_drive_motion(self, gate, distance, toolhead=False):
+        """Account for physical motor travel without duplicating Happy Hare Console drive totals."""
+        from extras.mmu.mmu_constants import (DRIVE_EXTRUDER_ONLY,
+            DRIVE_EXTRUDER_SYNCED_TO_GEAR, DRIVE_GEAR_SYNCED_TO_EXTRUDER)
+        drive = self.mmu.drive(gate)
+        mode = drive.get_sync_mode()
+        if toolhead:
+            # ToolHead.move already accounts for the primary extruder stepper.
+            owners = [drive.mmu_gear_stepper] if mode == DRIVE_GEAR_SYNCED_TO_EXTRUDER else []
+        elif mode in (DRIVE_EXTRUDER_SYNCED_TO_GEAR, DRIVE_GEAR_SYNCED_TO_EXTRUDER):
+            owners = [drive.mmu_gear_stepper, drive.mmu_extruder_stepper]
+        else:
+            owners = [drive.mmu_extruder_stepper if mode == DRIVE_EXTRUDER_ONLY else drive.mmu_gear_stepper]
+        seen = set()
+        for owner in owners:
+            for stepper in owner.get_steppers():
+                if id(stepper) not in seen:
+                    seen.add(id(stepper))
+                    stepper.harness_note_motion(distance)
+
     def _on_toolhead_move(self, distance):
-        """Advance filament when the gear is following a toolhead extrusion move."""
+        """Advance filament with a synced gear or an engaged extruder."""
         model = getattr(self.printer, 'harness_filament', None)
         gate = self.mmu.gate_selected
-        if model is None or gate is None or gate < 0:
+        slot = model.slot(gate) if model is not None else None
+        if slot is None:
             return
 
+        self._note_drive_motion(gate, distance, toolhead=True)
         from extras.mmu.mmu_constants import DRIVE_GEAR_SYNCED_TO_EXTRUDER
         if self.mmu.drive(gate).get_sync_mode() != DRIVE_GEAR_SYNCED_TO_EXTRUDER:
-            return
-        model.advance(gate, distance, 'toolhead extrusion')
+            gears = model._extruder_position(slot)
+            if not (model.tail[slot] <= gears <= model.tip[slot]):
+                return
+        model.advance(slot, distance, 'toolhead extrusion')
 
     def _driving_stepper(self, gate):
         """
@@ -825,7 +1126,7 @@ class Session:
         (mmu.drive(gate) -> MmuDrive.driving_stepper()).
 
         Falls back to the gear stepper if either is missing, so the harness degrades to its
-        older behaviour against a checkout that predates them rather than advancing nothing.
+        older behavior against a checkout that predates them rather than advancing nothing.
         """
         drive = self.mmu.drive(gate) if hasattr(self.mmu, 'drive') else None
         driving = getattr(drive, 'driving_stepper', None)
@@ -862,7 +1163,7 @@ class Session:
 
         Needed because a filament state change is a real event: putting filament at a
         gate trips the entry switch, which HH treats as an insert and responds to by
-        preloading that gate. Correct behaviour, but not what you want while arranging
+        preloading that gate. Correct behavior, but not what you want while arranging
         a starting position.
 
         Suppression uses min_event_systime = reactor.NEVER, which is exactly what
@@ -923,7 +1224,7 @@ class Session:
         return model
 
     # Plausible spool metadata for prime_gate_map(). Vendors and materials are real names a
-    # user would recognise, so the gate table, the LED filament_color render and the Spoolman
+    # user would recognize, so the gate table, the LED filament_color render and the Spoolman
     # paths all have something to show that is not "Unknown".
     FILAMENT_VENDORS = ('eSun', 'KVS', 'Bambu Labs', 'Prusa')
     FILAMENT_MATERIALS = ('ABS', 'ABS+', 'PLA', 'TPU', 'PLA+')
@@ -935,7 +1236,7 @@ class Session:
 
     def prime_gate_map(self, seed=0):
         """
-        Give every gate a vendor, material, colour and temperature. Returns
+        Give every gate a vendor, material, colour, temperature and example spool weights. Returns
         {gate: {what was set}}.
 
         A fresh machine has none of this - `MMU_STATUS` shows "Unknown | 200C | Unknown" on
@@ -956,6 +1257,10 @@ class Session:
         import random as _random
 
         rng = _random.Random(seed)
+        weights = _random.Random(seed + 1)
+        unknown_weight_gate = self.mmu.num_gates - 1
+        if unknown_weight_gate == 6:
+            unknown_weight_gate = 5
         applied = {}
         for gate in range(self.mmu.num_gates):
             material = rng.choice(self.FILAMENT_MATERIALS)
@@ -972,8 +1277,48 @@ class Session:
             self.mmu.p.default_gate_color[gate] = attrs['color'].lower()
             self.mmu.p.default_gate_temperature[gate] = attrs['temperature']
             self.mmu.p.default_gate_filament_name[gate] = attrs['name']
+            # Weight metadata does not change gate occupancy or physical filament state.
+            # Include empty, nearly empty (0.2%), and unknown-weight examples.
+            initial = -1 if gate == unknown_weight_gate else 1000
+            if initial < 0:
+                remaining = -1
+            elif gate % 7 == 1:
+                remaining = 0
+            elif gate == 6:
+                remaining = 2
+            else:
+                remaining = weights.randint(100, 1000)
+            # Set as the attributes above are: with Spoolman 'pull', MMU_GATE_MAP refuses a weight
+            self.mmu.gate_maps.gate_initial_weight[gate] = initial
+            self.mmu.gate_maps.gate_remaining_weight[gate] = remaining
+            self.mmu.p.default_gate_initial_weight[gate] = initial
+            self.mmu.p.default_gate_remaining_weight[gate] = remaining
             applied[gate] = attrs
+        self.mmu.gate_maps.persist_gate_map()
         return applied
+
+    def td1_lens(self, serial):
+        """
+        What an in-path TD-1 scanner has in front of it: (td, color) of the filament
+        crossing it, or None. For FakeTd1Transport.lens.
+
+        Happy Hare has no position for a scanner, so the model picks one: a scanner
+        several gates share is at the shared exit, a gate's own at its exit sensor.
+        The color is the gate's own where that is a hex value, and the TD follows from
+        how light it is. This is the truth; the scanner adds its own measurement error.
+        """
+        model = self.printer.harness_filament
+        for manager in self.mmu.td1.managers():
+            gates = [g for g in manager.mmu_unit.gate_range() if manager.serial_for(g) == serial]
+            for gate in gates:
+                at = model.landmark('mmu_shared_exit' if len(gates) > 1 else 'mmu_exit', gate)
+                if model.tail[gate] <= at <= model.tip[gate]:
+                    color = str(self.mmu.gate_color[gate] or '')[:6].lower()
+                    if not re.fullmatch('[0-9a-f]{6}', color):
+                        color = ('c0392b', '27ae60', '2980b9', 'f39c12')[gate % 4]
+                    light = sum(int(color[i:i + 2], 16) for i in (0, 2, 4)) / 765.
+                    return round(0.5 + 7.5 * light, 1), color
+        return None
 
     def attach_moonraker(self, spools=None, hostname='mmu-sim', **kwargs):
         """
@@ -999,6 +1344,11 @@ class Session:
             hostname=hostname, **kwargs)
         self.moonraker.component_init()
         self.moonraker_link = MoonrakerLink(self, self.moonraker)
+        # Plug in every configured TD-1 serial, with nothing in front of the lens yet.
+        # One Moonraker never lists would read as disconnected
+        if getattr(self.mmu, 'td1', None) is not None:
+            self.moonraker.td1.attach(*self.mmu.td1.devices)
+            self.moonraker_link.enable_td1_bridge()
         self.moonraker_link.settle()
         return self.moonraker_link
 
@@ -1016,7 +1366,9 @@ class Session:
         """
         uid_for = uid_for or (lambda gate: 'BADCAFE%03X' % gate)
         spools = []
+        maps = self.mmu.gate_maps
         for gate, attrs in sorted((self.primed or {}).items()):
+            initial = maps.gate_initial_weight[gate]
             spools.append({
                 'uid': uid_for(gate),
                 'gate': gate,
@@ -1025,10 +1377,12 @@ class Session:
                 'vendor': attrs['vendor'],
                 'color_hex': attrs['color'],
                 'extruder_temp': attrs['temperature'],
+                'remaining_weight': maps.gate_remaining_weight[gate] if initial > 0 else None,
+                'initial_weight': initial if initial > 0 else None,
             })
         return spools
 
-    def set_pacing(self, factor, wall=None):
+    def set_pacing(self, factor, wall=None, slices=None, callbacks=False):
         """
         How much of each move's real duration to spend in virtual time. Returns the factor.
 
@@ -1043,14 +1397,21 @@ class Session:
         move for as long as it claims to take, which is what makes it watchable; 0 (the
         default) never sleeps, so tests can pace freely. Left as None it is unchanged.
 
+        `slices` caps how many steps a move is walked in; 1 makes each move a single advance of
+        the clock, which is all that is needed when nobody watches it. Left as None there is
+        no cap beyond the pacer's own.
+
         Only meaningful for commands dispatched at TOP LEVEL (the console, and the tests):
         the pacer advances the reactor, which is illegal inside a reactor callback and is
-        skipped there. See PrinterMotionQueuing._pace.
+        skipped there. With `callbacks` a move made inside one waits for its time instead, and
+        the caller must keep advancing the clock until it is done, as the console does.
         """
         factor = max(0., float(factor))
         self.printer.harness_pacing = factor
         if wall is not None:
             self.printer.harness_pace_wall = max(0., float(wall))
+        self.printer.harness_pace_max_slices = slices
+        self.printer.harness_pace_callbacks = callbacks
         return factor
 
     @property
@@ -1097,6 +1458,23 @@ class Session:
             self.printer.send_event('klippy:ready')
         return self
 
+    def preload_park(self, gate):
+        """
+        Where a preload leaves this gate's filament: gate_preload_parking_distance from the
+        preload endstop. A printer that restarts with filament in its gates finds it there.
+        """
+        params = self.mmu.mmu_unit(gate).p
+        endstop = params.gate_preload_endstop or params.gate_homing_endstop
+        model = self.filament()
+        landmark = 'mmu_encoder' if endstop == 'encoder' else endstop
+        if landmark not in model.layout:
+            return TIP_AT_GATE
+        park = model.landmark(landmark, gate) + params.gate_preload_parking_distance
+        # A gate's own park is short of the hub: the default layout puts the shared exit only 10mm on
+        if endstop != 'mmu_shared_exit' and park >= model.landmark('mmu_shared_exit', gate):
+            park = model.landmark('mmu_shared_exit', gate) - 1.
+        return park
+
     def seed_loaded_gates(self, tip_position, status=None):
         """
         Put filament at every gate and persist an 'available' map, BEFORE klippy:ready.
@@ -1131,14 +1509,16 @@ class Session:
         """
         # NOT the selected gate/tool: that is seed_selection()'s job, and it has its own rules
         # about pairing with seed_selector_last_pos().
-        from extras.mmu.mmu_constants import GATE_AVAILABLE, VARS_MMU_GATE_STATUS
+        from extras.mmu.mmu_constants import GATE_AVAILABLE, GATE_EMPTY, VARS_MMU_GATE_STATUS
+        seeded_status = GATE_AVAILABLE if status is None else status
+        if not isinstance(seeded_status, (list, tuple)):
+            seeded_status = [seeded_status] * self.mmu.num_gates
         model = self.filament()
         for gate in range(self.mmu.num_gates):
-            model.place(gate, tip_position)
-        seeded_status = GATE_AVAILABLE if status is None else status
-        self.mmu.var_manager.set(VARS_MMU_GATE_STATUS,
-                                 [seeded_status] * self.mmu.num_gates)
-        self.mmu.p.default_gate_status[:] = [seeded_status] * self.mmu.num_gates
+            if seeded_status[gate] != GATE_EMPTY:
+                model.place(gate, self.preload_park(gate) if tip_position is AT_PRELOAD_PARK else tip_position)
+        self.mmu.var_manager.set(VARS_MMU_GATE_STATUS, list(seeded_status))
+        self.mmu.p.default_gate_status[:] = list(seeded_status)
         return self
 
     def seed_selection(self, gate, tool=None):
@@ -1230,7 +1610,7 @@ class Session:
                 homed.append(unit.name)
         return homed
 
-    def boot(self, extra=0.01, calibrate=False, gates_loaded_at=None, prime=False, seed=0,
+    def boot(self, extra=0.01, calibrate=False, gates_loaded_at=None, gate_status=None, prime=False, seed=0,
              pre_bootup=None, selected_gate=None, selected_tool=None, selector_last_pos=None,
              sensors_disabled=None):
         """
@@ -1246,7 +1626,9 @@ class Session:
 
         gates_loaded_at=<tip position> is the same idea for the gate map - see
         seed_loaded_gates(). Only the console passes it, and only when it is about to preload
-        every gate anyway.
+        every gate anyway. gate_status is a callable giving the status to persist for each gate
+        (called after priming, so it can read the spool weights); a gate it marks empty gets no
+        filament.
 
         prime=True is the same idea again, for the filament ATTRIBUTES - see prime_gate_map().
         Also before ready, and for the same reason: __MMU_BOOTUP prints the gate/filament table,
@@ -1302,7 +1684,7 @@ class Session:
             if prime:
                 self.primed = self.prime_gate_map(seed=seed)
             if gates_loaded_at is not None:
-                self.seed_loaded_gates(gates_loaded_at)
+                self.seed_loaded_gates(gates_loaded_at, gate_status() if gate_status else None)
             if selected_gate is not None:
                 self.seed_selection(selected_gate, selected_tool)
             if selector_last_pos is not None:
@@ -1473,6 +1855,8 @@ class _SensorHandle:
     def kind(self):
         """
         'switch'       - a real switch pin, driven through the buttons callback
+        'hall'         - hall filament width sensor (MmuHallEndstop) on two ADC pins; driven
+                         by feeding both pins the readings of a filament or of none
         'proportional' - ADC backed (MmuProportionalSensor); driven by feeding a value
         'virtual'      - derived/virtual endstop sensor; driven via trigger_handler
 
@@ -1482,6 +1866,8 @@ class _SensorHandle:
         """
         if hasattr(self.sensor, 'switch_pin'):
             return 'switch'
+        if hasattr(self.sensor, 'mcu_adc2'):
+            return 'hall'
         if hasattr(self.sensor, 'mcu_adc'):
             return 'proportional'
         if hasattr(self.sensor, 'trigger_handler'):
@@ -1495,6 +1881,8 @@ class _SensorHandle:
             # min_event_systime gating and insert/runout dispatch all run.
             buttons = self._session.printer.lookup_object('buttons')
             buttons.press(self.sensor.switch_pin, state)
+        elif kind == 'hall':
+            self._feed_hall(state)
         elif kind == 'proportional':
             # No switch to press: drive the ADC to a value past the trigger threshold.
             self.feed(self._extreme_value() if state else self.neutral_value(),
@@ -1516,9 +1904,31 @@ class _SensorHandle:
             self._session.reactor.advance(0.)
         return self
 
+    # -- hall filament width sensors ---------------------------------------
+    HALL_FILAMENT_DIAMETER = 1.75
+
+    def _feed_hall(self, present):
+        """
+        Feed both ADC pins what the sensor would read with a 1.75mm filament in it, or with
+        none, using the sensor's own calibration to turn a diameter into raw readings. The
+        sensor smooths its diameter over successive readings, so keep feeding until the
+        state flips, as a real one would over a few report intervals.
+        """
+        sensor = self.sensor
+        diameter = self.HALL_FILAMENT_DIAMETER if present else 0.
+        slope = (sensor.dia2 - sensor.dia1) / (sensor.rawdia2 - sensor.rawdia1)
+        raw = max(0., (diameter - sensor.dia1) / slope + sensor.rawdia1)
+        value = raw / 2 / 10000.    # Each pin's share, as the 0..1 reading HH scales by 10000
+        for _ in range(50):
+            sensor.mcu_adc.feed(value)
+            sensor.mcu_adc2.feed(value)
+            if (sensor.diameter > sensor.hall_min_diameter) == present:
+                return
+        raise AssertionError('hall sensor %r never read %s' % (self.name, 'filament' if present else 'empty'))
+
     # -- proportional (ADC) sensors ----------------------------------------
     def neutral_value(self):
-        """The raw ADC reading meaning "no force" - normalises to 0.0."""
+        """The raw ADC reading meaning "no force" - normalizes to 0.0."""
         return getattr(self.sensor, '_neutral_point', 0.5)
 
     def _extreme_value(self):
@@ -1540,7 +1950,7 @@ class _SensorHandle:
 
     @property
     def value(self):
-        """Normalised [-1.0, 1.0] reading, for proportional sensors."""
+        """Normalized [-1.0, 1.0] reading, for proportional sensors."""
         return getattr(self.sensor, 'value', None)
 
     def clear(self, settle=True):

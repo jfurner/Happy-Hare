@@ -1,4 +1,4 @@
-menu "Purge                (_MMU_PURGE)"
+menu "Purge                    (_MMU_PURGE)"
   help
     Happy Hare reference purging macro configuration variables.
 
@@ -12,5 +12,13 @@ menu "Purge                (_MMU_PURGE)"
 
       Set as fast as possible without the extruder skipping steps.
       Extruder current can also be increased in mmu_parameters.cfg.
+
+  config VAR_PURGE_PURGE_LENGTH_ADDITION
+    float "Purge length addition"
+    default 0
+    range 0 1000
+    help
+      Fixed length (mm) of filament purged on top of the purge volume
+      Happy Hare calculates for the toolchange. 0 to disable.
 
 endmenu

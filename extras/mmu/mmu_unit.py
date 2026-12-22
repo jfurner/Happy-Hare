@@ -22,7 +22,7 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
 
-import logging, importlib, math, os, time, re, traceback
+import logging, importlib, math, os, time, re, traceback, contextlib
 
 from dataclasses                        import dataclass, replace
 from itertools                          import chain
@@ -48,6 +48,7 @@ from .unit.selectors.mmu_base_selectors import VirtualSelector
 from .unit.mmu_environment_manager      import MmuEnvironmentManager
 from .unit.mmu_fan_manager              import MmuFanManager
 from .unit.mmu_nfc_manager              import MmuNfcManager
+from .unit.mmu_td1_manager              import MmuTd1Manager
 from .mmu_utils                         import MmuError
 
 
@@ -71,6 +72,8 @@ class MmuUnit:
         self.unit_index = unit_index
         self.first_gate = first_gate
         self.name = config.get_name().split()[-1]
+        if not re.fullmatch(r"[a-z][a-z0-9_-]*", self.name):
+            raise config.error("MMU: Unit name '%s' is invalid. Use only lowercase letters, digits, '_' and '-', starting with a letter" % self.name)
         self.printer = config.get_printer()
 
         self.num_gates = config.getint('num_gates')
@@ -99,6 +102,7 @@ class MmuUnit:
             filament_always_gripped: bool = False    # Is filament always gripped by MMU (overrides gear/extruder syncing assumptions)
             show_bypass: bool = False                # Does design has selectable filament bypass (only type-A and type-C). Only one allowed per mmu_machine!
             filament_buffer: bool = False            # Does design has buffer to catch loose filament on rewind (allows for faster loading speeds)
+            gear_rotates_spool: bool = False         # Can the gear motor itself turn the spool (type-B without an eSpooler)
 
         DEF_PROFILE = MmuUnitProfile()
 
@@ -114,11 +118,11 @@ class MmuUnit:
             VENDOR_QUATTRO_BOX:  replace(DEF_PROFILE, filament_always_gripped=True),
             VENDOR_MMX:          replace(DEF_PROFILE, selector_type=SELECTOR_SERVO),
             VENDOR_MMX6:         replace(DEF_PROFILE, selector_type=SELECTOR_ROTARY),
-            VENDOR_VVD:          replace(DEF_PROFILE, selector_type=SELECTOR_INDEXED, filament_always_gripped=True),
+            VENDOR_VVD:          replace(DEF_PROFILE, selector_type=SELECTOR_INDEXED, filament_always_gripped=True, gear_rotates_spool=True),
             VENDOR_KMS:          replace(DEF_PROFILE, filament_always_gripped=True),
             VENDOR_EMU:          replace(DEF_PROFILE, variable_bowden_lengths=True, filament_always_gripped=True),
             VENDOR_LOW_RIDER:    replace(DEF_PROFILE, selector_type=SELECTOR_ROTARY),
-            VENDOR_QIDI:         replace(DEF_PROFILE, variable_rotation_distances=False, filament_always_gripped=True),
+            VENDOR_QIDI:         replace(DEF_PROFILE, variable_rotation_distances=False, filament_always_gripped=True, gear_rotates_spool=True),
         }
 
         if self.mmu_vendor == VENDOR_PRUSA:
@@ -134,9 +138,10 @@ class MmuUnit:
         self.filament_always_gripped =     bool(config.getint('filament_always_gripped', profile.filament_always_gripped))
         self.show_bypass =                 bool(config.getint('show_bypass', profile.show_bypass))
         self.filament_buffer =             bool(config.getint('filament_buffer', profile.filament_buffer))
+        self.gear_rotates_spool =          bool(config.getint('gear_rotates_spool', profile.gear_rotates_spool))
 
-        # Can selector mechanism allow selection of other gates on unit when filament is loaded
-        self.can_crossload = self.selector_type in [SELECTOR_VIRTUAL, SELECTOR_SERVO, SELECTOR_INDEXED, SELECTOR_MACRO, SELECTOR_ROTARY]
+        # When set, gate selections switch the active gate/drive without moving the selector (see wrap_hold_selector)
+        self.selector_held = False
 
 
         # ---------------------------------------------------------------------------------------------------
@@ -212,6 +217,32 @@ class MmuUnit:
             for name in self.environment_sensors
         ]
 
+        # Enclosure vent servo(s), opened by the environment manager while drying
+        self.vent_servo = config.get('vent_servo', '')
+        self.vent_servos = list(config.getlist('vent_servos', []))
+
+        if len(self.vent_servos) not in [0, self.num_gates]:
+            raise config.error("'vent_servos' must be empty or a comma separated list of 'num_gates' elements")
+
+        if self.vent_servo and self.vent_servos:
+            raise config.error("Can't configure both single and per-gate MMU vent servos")
+
+        def resolve_vent_servo(name):
+            # Venting needs mmu_servo's scheduled moves; a plain [servo] would fail at runtime
+            name = resolve_object_name(config, name, "mmu_servo ", "vent servo")
+            if name and not name.startswith("mmu_servo "):
+                raise config.error("Vent servo '%s' in [mmu_unit %s] must be an [mmu_servo] section" % (name, self.name))
+            return name
+
+        self.vent_servo = resolve_vent_servo(self.vent_servo)
+        self.vent_servos = [resolve_vent_servo(name) for name in self.vent_servos]
+
+        # Venting is part of the drying cycle, so without a heater the vent is never opened
+        if self.has_vent_servo() and not self.has_heater():
+            logging.warning(
+                "MMU: mmu_unit %s has a vent servo but no filament heater; "
+                "the vent only opens during a drying cycle so it will stay closed" % self.name)
+
 
         # ---------------------------------------------------------------------------------------------------
         # Optional NFC readers for spool rfid tags
@@ -244,6 +275,43 @@ class MmuUnit:
         # enable/active state stays independent per gate. Adjacency is a hardware-layout
         # fact, not something validated here. See installer/boards/custom/Kconfig.vvd
         # for the in-tree example (the ViViD machine).
+
+
+        # ---------------------------------------------------------------------------------------------------
+        # Optional TD-1 filament measurement scanners
+        # ---------------------------------------------------------------------------------------------------
+
+        # USB devices owned by Moonraker's [td1] component, not klipper objects, so
+        # unlike NFC readers there is no section to validate - only serials to store.
+        #
+        # Same split as the NFC readers:
+        #   'td1_device'  - a scanner filament does NOT pass through, that you present
+        #                   filament to by hand. Its readings are staged as pending and
+        #                   applied to the next gate preloaded, like a shared tag read.
+        #   'td1_devices' - one entry per gate in local gate order, in the filament path.
+        #                   Repeat a serial for a scanner sitting in a shared part of the
+        #                   bowden; leave an entry blank for a gate with no scanner.
+        # Both are optional and any combination is possible.
+        self.td1_device = config.get('td1_device', '').strip()
+        self.td1_devices = [
+            name.strip() for name in config.getlist('td1_devices', [])
+        ]
+
+        # A blank entry means "no scanner on this gate", as in 'nfc_readers'. Reject a
+        # literal '-' rather than treat it as a serial that never connects
+        if any(name == '-' for name in self.td1_devices):
+            raise config.error(
+                "'td1_devices' uses a blank entry for a gate with no scanner, not '-' "
+                "(unit %s)" % self.name)
+
+        if config.get('td1_device', None) is not None and not self.td1_device:
+            raise config.error("'td1_device' requires a Moonraker TD-1 USB serial number")
+
+        if len(self.td1_devices) not in [0, self.num_gates]:
+            raise config.error("'td1_devices' must be empty or a comma separated list of 'num_gates' elements")
+
+        # A serial may repeat within 'td1_devices' and across units: one physical scanner
+        # can serve several gates or units, sharing one MmuTd1Device
 
 
         # ---------------------------------------------------------------------------------------------------
@@ -439,25 +507,46 @@ class MmuUnit:
         else:
             logging.info("MMU: - No mmu_leds specified")
 
-        # Load optional mmu_encoder (can be a shared encoder so check for existence first)
-        self.encoder = None
-        encoder_name = config.get('encoder', None)
-        if encoder_name:
-            section = 'mmu_encoder %s' % encoder_name
-            self.encoder = self.printer.lookup_object(section, None)
-            if not self.encoder:
-                if config.has_section(section):
-                    c = config.getsection(section)
-                    self.encoder = MmuEncoder(c, self, self.p)
-                    self.printer.add_object(c.get_name(), self.encoder) # Must register
-                    logging.info("MMU: Created: [%s]" % c.get_name())
-                else:
-                    raise config.error("Encoder section [%s] not found!" % section)
-            else:
-                self.encoder.add_unit(self)
+        # Load optional mmu_encoder(s). 'encoder' names one encoder that every gate shares (which
+        # may itself be shared with another unit, so check for existence first), or one encoder
+        # per gate for a unit with a wheel on each. Each physical encoder is one MmuEncoder with
+        # its own resolution, calibration and measurement state; gates sharing one physical
+        # encoder reference the same object
+        self.encoders = []              # Distinct encoders, in gate order
+        self.encoders_by_gate = []      # Local gate -> MmuEncoder (or empty without an encoder)
+        encoder_names = config.getlist('encoder', None)
+        if encoder_names:
+            if len(encoder_names) not in (1, self.num_gates):
+                raise config.error(
+                    "[%s] encoder: name one encoder for every gate, or one per gate (%d), not %d"
+                    % (config.get_name(), self.num_gates, len(encoder_names)))
+            for encoder_name in encoder_names:
+                section = 'mmu_encoder %s' % encoder_name
+                encoder = self.printer.lookup_object(section, None)
+                if not encoder:
+                    if config.has_section(section):
+                        c = config.getsection(section)
+                        encoder = MmuEncoder(c, self, self.p)
+                        self.printer.add_object(c.get_name(), encoder) # Must register
+                        logging.info("MMU: Created: [%s]" % c.get_name())
+                    else:
+                        raise config.error("Encoder section [%s] not found!" % section)
+                elif encoder not in self.encoders:
+                    encoder.add_unit(self)
+                if encoder not in self.encoders:
+                    self.encoders.append(encoder)
+                self.encoders_by_gate.append(encoder)
+            if len(encoder_names) == 1:
+                self.encoders_by_gate *= self.num_gates
         else:
             logging.info("MMU: - No mmu_encoder specified")
             self.calibrator.mark_calibrated(CALIBRATED_ENCODER)
+        self._check_encoder_capabilities(config)
+        # The encoders were not known when the parameters loaded
+        try:
+            self.p._validate_gate_endstop_to_encoder(self.p.gate_endstop_to_encoder)
+        except ValueError as e:
+            raise config.error("[%s] %s" % (config.get_name(), e))
 
         # Load optional sync-feedback mmu_buffer (can be a shared buffer so check for existence first)
         self.buffer = None
@@ -494,6 +583,10 @@ class MmuUnit:
         self.nfc_manager = MmuNfcManager(params, self, self.p)
         logging.info("MMU: Created: nfc manager for unit %s" % self.name)
 
+        # Create TD-1 manager
+        self.td1_manager = MmuTd1Manager(params, self, self.p)
+        logging.info("MMU: Created: td1 manager for unit %s" % self.name)
+
         self.subcomponents = [
             self.calibrator,
             self.toolhead_wrapper,
@@ -501,12 +594,13 @@ class MmuUnit:
             self.sensors,
             self.espooler,
             self.leds,
-            self.encoder,
+            *self.encoders,
             self.buffer,
             self.sync_feedback,
             self.environment_manager,
             self.fan_manager,
             self.nfc_manager,
+            self.td1_manager,
         ]
 
 
@@ -532,7 +626,7 @@ class MmuUnit:
                     [self.sensors.shared_exit_sensor],
                     [self.buffer.compression_sensor] if self.buffer else [],
                     [self.buffer.tension_sensor] if self.buffer else [],
-                    [self.encoder.endstop_sensor] if self.encoder else [],
+                    [encoder.endstop_sensor for encoder in self.encoders],
                     (self.toolhead_wrapper.sensors or {}).values(),
                 )
 
@@ -684,7 +778,108 @@ class MmuUnit:
         return self.buffer is not None
 
     def has_encoder(self):
-        return self.encoder is not None
+        return bool(self.encoders)
+
+
+    def encoder_for(self, gate):
+        """The encoder that measures 'gate' (a global gate of this unit), or None."""
+        if not self.encoders:
+            return None
+        if self.owns_gate(gate):
+            return self.encoders_by_gate[self.local_gate(gate)]
+        return self.encoders[0]     # Bypass, unknown or another unit's gate
+
+
+    def encoder_path_is_private(self, gate, other_gate):
+        """
+        True if 'gate' can be homed into its encoder while 'other_gate' is loaded: each has its
+        own wheel, and gate_post_encoder_clearance (the path past a wheel before the gates
+        merge, 0 or less if not known) covers the furthest that a preload, an NFC neighbor
+        eviction or an NFC scan can push the filament.
+        """
+        if not (self.owns_gate(gate) and self.owns_gate(other_gate)):
+            return False
+        if self.encoder_for(gate) is self.encoder_for(other_gate):
+            return False
+        p = self.p
+        if p.gate_post_encoder_clearance <= 0:
+            return False
+        window = p.nfc_gate_jog_scan_window
+        reach = max(
+            p.gate_homing_max * p.gate_load_attempts + (max(window[1], 0.) if window else 0.),
+            p.gate_preload_homing_max * p.gate_preload_attempts,
+        )
+        if any(window):
+            # A scan homes forward again from its datum to re-park
+            reach = max(reach, 2 * p.gate_homing_max)
+        if p.gate_post_encoder_clearance < reach:
+            self.mmu.log_debug(
+                "gate_post_encoder_clearance (%.1fmm) is less than the %.1fmm that homing gate %d "
+                "can reach past its encoder" % (p.gate_post_encoder_clearance, reach, gate))
+            return False
+        return True
+
+
+    @property
+    def encoder(self):
+        """
+        The encoder in use: the selected gate's while this unit has it selected, else the
+        unit's first. With one encoder for every gate (the usual case) that is always the same
+        object, so code written for one encoder per unit keeps working unchanged.
+        """
+        if not self.encoders:
+            return None
+        if len(self.encoders) == 1:
+            return self.encoders[0]
+        return self.encoder_for(self.mmu_machine.mmu_controller.gate_selected)
+
+
+    # The encoder as a homing endstop, which an encoder whose counts arrive late can't do well
+    ENCODER_HOMING_PARAMS = ('gate_homing_endstop', 'gate_preload_endstop', 'extruder_homing_endstop')
+
+    def _check_encoder_capabilities(self, config):
+        """
+        Uses the encoder's counter backend doesn't support (an analog one: its counts arrive
+        after the move) are opt-in: off by default, honoured with a warning when set explicitly
+        in [mmu_unit_parameters]. Only a default that would use one unasked stops the start.
+        With an encoder per gate, each of them is checked.
+        """
+        for encoder in self.encoders:
+            self._check_one_encoder(config, encoder)
+
+    def _check_one_encoder(self, config, encoder):
+        if encoder.supports_homing() and encoder.supports_move_validation():
+            return
+        params = config.getsection('mmu_unit_parameters %s' % self.name)
+        present = {str(o).strip().lower() for o in params.get_prefix_options('')}
+        late = "its counts arrive up to %.2fs after the move" % encoder.report_latency()
+
+        if not encoder.supports_move_validation():
+            if 'encoder_move_validation' not in present:
+                self.p.encoder_move_validation = 0
+            elif self.p.encoder_move_validation:
+                logging.warning(
+                    "MMU: [%s] encoder_move_validation: 1 with analog [mmu_encoder %s]: %s, "
+                    "so a move may be judged short" % (params.get_name(), encoder.name, late))
+
+        if not encoder.supports_homing():
+            for name in self.ENCODER_HOMING_PARAMS:
+                if getattr(self.p, name) != SENSOR_ENCODER:
+                    continue
+                # Parameters have already resolved preload inheritance. Check the raw
+                # option to attribute an inherited encoder choice to the gate's opt-in.
+                source = name
+                if name == 'gate_preload_endstop' and not params.get(name, '').strip():
+                    source = 'gate_homing_endstop'
+                if source not in present:
+                    raise config.error(
+                        "[%s] %s defaults to '%s', but [mmu_encoder %s] is analog (%s). Set %s "
+                        "to another endstop, or to '%s' to home on it anyway"
+                        % (params.get_name(), name, SENSOR_ENCODER, encoder.name, late, name,
+                           SENSOR_ENCODER))
+                logging.warning(
+                    "MMU: [%s] %s: %s with analog [mmu_encoder %s]: %s, so homing stops late"
+                    % (params.get_name(), name, SENSOR_ENCODER, encoder.name, late))
 
     def has_espooler(self):
         return self.espooler is not None
@@ -693,19 +888,25 @@ class MmuUnit:
         return self.leds is not None
 
     def has_heater(self):
-        return self.filament_heater or self.filament_heaters
+        return bool(self.filament_heater or any(self.filament_heaters))
+
+    def has_vent_servo(self):
+        return bool(self.vent_servo or any(self.vent_servos))
 
     def has_fan(self):
-        return self.fan or any(self.fans)
+        return bool(self.fan or any(self.fans))
 
     def has_per_gate_fans(self):
         return bool(self.fans)
 
     def has_bypass(self):
-        return self.show_bypass
+        return self.mmu_machine.unit_with_bypass is self
 
     def has_filament_buffer(self):
         return self.filament_buffer
+
+    def has_td1(self):
+        return bool(self.td1_device or any(self.td1_devices))
 
     def motors_onoff(self, on=False, motor="all"):
         if motor in ["all", "gear", "gears"]:
@@ -725,7 +926,7 @@ class MmuUnit:
         if not isinstance(gate, int): return False
         if gate == TOOL_GATE_UNKNOWN:
             return True
-        if gate == TOOL_GATE_BYPASS and self.selector.has_bypass():
+        if gate == TOOL_GATE_BYPASS and self.selector.has_bypass() and self.has_bypass():
             return True
         return (self.first_gate <= gate < self.first_gate + self.num_gates)
 
@@ -744,6 +945,49 @@ class MmuUnit:
 
     def gate_range(self):
         return list(range(self.first_gate, self.first_gate + self.num_gates))
+
+
+    @property
+    def can_crossload(self):
+        """
+        Whether other gates on this unit can be operated while filament is loaded. A type-C
+        selector can't move with filament loaded, so it crossloads in place: other gates must
+        home to their own exit sensor and park behind it, short of the selector.
+        """
+        if self.selector_type == SELECTOR_LINEAR_MULTI_GEAR:
+            return (
+                self.p.gate_preload_endstop == SENSOR_EXIT_PREFIX
+                and self.p.gate_preload_parking_distance < 0
+                and self.sensors is not None
+                and all(self.sensors.exit_sensors.get(gate) is not None for gate in self.gate_range())
+            )
+        return self.selector_type in [SELECTOR_VIRTUAL, SELECTOR_SERVO, SELECTOR_INDEXED, SELECTOR_MACRO, SELECTOR_ROTARY]
+
+
+    def crossload_in_place(self, gate):
+        """
+        True if operating on 'gate' is a type-C crossload, where the selector must stay put
+        because this unit has filament from another gate (or the bypass) loaded through it.
+        """
+        return (
+            self.selector_type == SELECTOR_LINEAR_MULTI_GEAR
+            and self.mmu.filament_pos != FILAMENT_POS_UNLOADED
+            and self is self.mmu.mmu_unit()
+            and gate != self.mmu.gate_selected
+        )
+
+
+    @contextlib.contextmanager
+    def wrap_hold_selector(self, hold=True):
+        """
+        Hold this unit's selector in place for the enclosed gate selections. hold=False is a no-op.
+        """
+        prev = self.selector_held
+        self.selector_held = prev or hold
+        try:
+            yield self
+        finally:
+            self.selector_held = prev
 
 
     def local_gate(self, gate, force_physical=False):
@@ -975,7 +1219,7 @@ class MmuUnit:
             'variable_bowden_lengths': self.variable_bowden_lengths,
             'require_bowden_move': self.require_bowden_move,
             'filament_always_gripped': self.filament_always_gripped,
-            'has_bypass': self.show_bypass,
+            'has_bypass': self.has_bypass(),
             'can_crossload': self.can_crossload,
             'multi_gear': self.multigear,
             'filament_buffer': self.filament_buffer,
@@ -991,10 +1235,19 @@ class MmuUnit:
             unit_info['environment_sensors'] = self.environment_sensors
             unit_info['filament_heaters'] = self.filament_heaters
 
+        if len(self.encoders) > 1:
+            # Per-gate encoders, each a [mmu_encoder] object with its own status
+            unit_info['encoders'] = [encoder.name for encoder in self.encoders_by_gate]
+
         if self.fan:
             unit_info['fan'] = self.fan
         elif self.fans:
             unit_info['fans'] = self.fans
+
+        if self.vent_servo:
+            unit_info['vent_servo'] = self.vent_servo
+        elif self.vent_servos:
+            unit_info['vent_servos'] = self.vent_servos
 
         if self.nfc_reader:
             # Single (shared) NFC reader
@@ -1003,5 +1256,13 @@ class MmuUnit:
         elif self.nfc_readers:
             # Per-gate NFC reader
             unit_info['nfc_readers'] = self.nfc_readers
+
+        if self.td1_device:
+            # Off-path TD-1 scanner, presented to by hand
+            unit_info['td1_device'] = self.td1_device
+
+        if self.td1_devices:
+            # Per-gate TD-1 scanners, in the filament path
+            unit_info['td1_devices'] = self.td1_devices
 
         return unit_info

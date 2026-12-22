@@ -103,6 +103,7 @@ class MmuRunoutHelper:
             insert_remove_in_print=False,
             button_handler=None,
             register=True,
+            registration_name=None,
         ):
         """
         gcodes: dict of gcode macros to call for each event type.
@@ -131,14 +132,14 @@ class MmuRunoutHelper:
 
         self.printer.register_event_handler("klippy:ready", self._handle_ready)
 
-        if register:
+        for sensor_name in dict.fromkeys((name, registration_name or name)) if register else ():
             self.gcode.register_mux_command(
-                "QUERY_FILAMENT_SENSOR", "SENSOR", self.name,
+                "QUERY_FILAMENT_SENSOR", "SENSOR", sensor_name,
                 self.cmd_QUERY_FILAMENT_SENSOR,
                 desc=self.cmd_QUERY_FILAMENT_SENSOR_help)
 
             self.gcode.register_mux_command(
-                "SET_FILAMENT_SENSOR", "SENSOR", self.name,
+                "SET_FILAMENT_SENSOR", "SENSOR", sensor_name,
                 self.cmd_SET_FILAMENT_SENSOR,
                 desc=self.cmd_SET_FILAMENT_SENSOR_help)
 
@@ -306,6 +307,7 @@ class MmuRunoutHelper:
         mmu = self.printer.lookup_object('mmu', None)
         if mmu is not None:
             mmu.sensor_manager.persist_sensor_enabled_change(self)
+            mmu.movement_telemetry.command_end()
 
 
 
@@ -357,9 +359,15 @@ class MmuSensor:
         insert_remove_in_print=False,
         button_handler=None,
         register=True,
+        short_name=True,
     ):
         self.printer = config.get_printer()
         name = self.name = "%s_%d" % (name_prefix, gate) if gate is not None else name_prefix
+        self.registration_name = name
+
+        # Simple way to shorten the Mailsail/Fluidd displayed names if only a single mmu unit
+        if register and short_name and len(config.getsection('mmu_machine').getlist('units')) == 1:
+            self.registration_name = name.split(':', 1)[-1]
 
         gate_arg = (" GATE=%d" % gate) if gate is not None else ""
 
@@ -378,16 +386,29 @@ class MmuSensor:
             insert_remove_in_print=insert_remove_in_print,
             button_handler=button_handler,
             register=register,
+            registration_name=self.registration_name,
         )
 
         self.runout_helper = ro_helper
-        self.get_status = ro_helper.get_status
 
         # This will make sensor visible in UI's like Mainsail/Fluidd and allow it to be disabled
         if register:
-            self.printer.add_object(f"filament_switch_sensor {name}", self)
+            self.printer.add_object(f"filament_switch_sensor {self.registration_name}", self)
 
         logging.info(f"MMU: Created MmuSensor({name})")
+
+
+    # A method, not an instance attribute bound to the runout helper, so that a subclass
+    # can extend it
+    def get_status(self, eventtime=None):
+        return self.runout_helper.get_status(eventtime)
+
+
+    def release_margin(self, speed):
+        # How far past the trigger point a homing move may end and still trust
+        # this sensor to have reported the filament state. A sensor that lags
+        # (the hall endstop filters its diameter) overrides this.
+        return 0.
 
 
 
@@ -404,7 +425,11 @@ class MmuSwitchSensor(MmuSensor):
         if switch_pin is not None:
             buttons = self.printer.load_object(config, 'buttons')
             # TODO debounce_delay will be read for supplied config, could this solve mmu_entry flutter issue?
-            buttons.register_debounce_button(switch_pin, self._button_handler, config)
+            if hasattr(buttons, 'register_debounce_button'):
+                buttons.register_debounce_button(switch_pin, self._button_handler, config)
+            else:
+                # Klipper before v0.12.0-460 (e.g. RatOS) has no debounce support
+                buttons.register_buttons([switch_pin], self._button_handler)
 
 
     # Handler for digital switch sensors to update state

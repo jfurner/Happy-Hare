@@ -111,7 +111,7 @@ def _fire_nfc(endstop, eventtime):
 
     This matters because the poll loop IS the mechanism under test. A homing move ticks
     a non-blocking presence probe, and probe_poll() may answer None several times before
-    a scan completes (see MmuNfcReader's probe contract) - behaviour that only exists if
+    a scan completes (see MmuNfcReader's probe contract) - behavior that only exists if
     something actually ticks it. Calling trigger_handler() directly would bypass the
     probe entirely and any test about it would be vacuous.
 
@@ -169,6 +169,9 @@ class HomingMove:
         printer = self.printer
         reactor = printer.get_reactor()
         model = getattr(printer, 'harness_filament', None)
+        gate = self._gate()
+        # Sensor callbacks may alter sync while the homing move is in progress.
+        self.filament_motor_mode = model._motion_mode(gate, '') if model is not None and gate is not None else None
 
         # A SELECTOR homing move, or a filament one? MmuGenericRail.home() passes the
         # MmuStepper it is homing as our 'toolhead', so the selector axes published by the
@@ -205,14 +208,17 @@ class HomingMove:
         # MmuStepper.commanded_pos at position_endstop for _home_selector.
         #
         # A FILAMENT move is resolved against the filament model, which already tracks
-        # position independently, and halts at start_axis + travel. That is the behaviour the
-        # whole filament/sensor model was built and validated against; it does not register
-        # motion because HH measures it from commanded coordinates (do_homing_move returns
-        # trig_pos/halt_pos), never from the mcu step count.
+        # position independently, and halts at start_axis + travel. That is the behavior the
+        # whole filament/sensor model was built and validated against. HH measures it from
+        # commanded coordinates (do_homing_move returns trig_pos/halt_pos); the travel is
+        # registered on the stepper as well, for the position read back while it moves.
         if axis is not None:
             winner, travel = self._resolve_selector(axis, leaves, axis.carriage, delta)
         else:
             winner, travel = self._resolve(model, leaves, delta, triggered)
+        # As Klipper's drip_move: until it halts, the stepper reports the whole move
+        if hasattr(toolhead, 'commanded_pos'):
+            toolhead.commanded_pos = target_axis
 
         # May be None: a filament homing move with NO gate selected is something a developer
         # can genuinely provoke (_MMU_TEST's movement probes do). _resolve already bails out on
@@ -259,6 +265,13 @@ class HomingMove:
         _home_wait_all(self.endstops, print_time)
         for sp in self.stepper_positions:
             sp.note_home_end(print_time)
+        if probe_pos:
+            # The trigger position, as real Klipper's probe_pos branch reports
+            # it. The non-probe branch reports the move TARGET instead (its
+            # `trigpos = movepos`), which is what a manual_home without probe_pos
+            # does on Kalico - HH measures distances from trig_pos, so the two
+            # must stay distinct here.
+            return [halt_axis, 0., 0., 0.]
         return movepos
 
     def _resolve(self, model, leaves, delta, sought=True):
@@ -330,8 +343,11 @@ class HomingMove:
             yield amount
 
     def _advance_filament(self, model, gate, total, speed, reason):
+        # The stepper travels with the filament, so a position read back partway is where it has got to
         for amount in self._pace_slices(total, speed):
-            model.advance(gate, amount, reason)
+            model.advance(gate, amount, reason, motor_mode=self.filament_motor_mode)
+            for stepper in self.toolhead.get_steppers():
+                stepper.harness_note_motion(amount)
 
     def _move_selector(self, axis, delta, speed=None):
         """
@@ -380,6 +396,9 @@ class HomingMove:
         mmu = self.printer.lookup_object('mmu', None)
         if mmu is None:
             return None
+        model = getattr(self.printer, 'harness_filament', None)
+        if model is not None:
+            return model.slot(mmu.gate_selected)
         gate = mmu.gate_selected
         return gate if gate is not None and gate >= 0 else None
 
@@ -417,11 +436,13 @@ class PrinterHoming:
                     probe_pos, triggered, check_triggered):
         """
         NOTE the `probe_pos` parameter. This is the NEWER Klipper signature - mainline
-        v0.13.0-111 has manual_home(self, toolhead, endstops, pos, speed, triggered,
-        check_triggered) with no probe_pos, while HH passes 7 arguments
-        (extras/mmu_stepper.py:884). So this is a second independent confirmation that
-        Happy Hare targets a bleeding-edge Klipper, alongside its hard requirement on
-        extras/motion_queuing.py (absent from mainline entirely).
+        v0.13.0-111 and forks such as Kalico have manual_home(self, toolhead, endstops,
+        pos, speed, triggered, check_triggered) with no probe_pos and no return value.
+        HH's do_homing_move introspects this signature and uses manual_home when
+        probe_pos is present, driving HomingMove directly otherwise (a manual_home
+        without probe_pos would report the move target as the trigger position),
+        so this keeps the Klipper shape. (Mainline also lacks extras/motion_queuing.py,
+        HH's other bleeding-edge dependency.)
         """
         hmove = HomingMove(self.printer, endstops, toolhead)
         try:
@@ -439,8 +460,9 @@ class PrinterHoming:
 
 
 def load_config(config):
-    # Required: HH does lookup_object('homing') (extras/mmu_stepper.py:883), and the
-    # object only exists because ToolHead preloads this module by name. Without a
-    # load_config here, load_object returns its default and the lookup fails with
+    # Required: the harness and tests (e.g. the Kalico manual_home signature test
+    # in test_mmu_motion.py) do lookup_object('homing'), and the object only exists
+    # because ToolHead preloads this module by name. Without a load_config here,
+    # load_object returns its default and the lookup fails with
     # "Unknown config object 'homing'".
     return PrinterHoming(config)

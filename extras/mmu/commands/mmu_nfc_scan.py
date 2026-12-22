@@ -104,6 +104,11 @@ class MmuNfcScanCommand(BaseCommand):
             self.mmu.log_error("Operation not possible: Can't crossload on this mmu type")
             return
 
+        # The scan jogs forward past the gate endstop, toward a selector held at another gate
+        if scan_unit.crossload_in_place(gate):
+            self.mmu.log_error("Operation not possible: Can't NFC scan another gate while filament is loaded on this mmu type")
+            return
+
         mmu.log_always("Scanning gate %d for NFC tag..." % gate)
         try:
             with mmu.wrap_sync_gear_to_extruder():
@@ -122,10 +127,12 @@ class MmuNfcScanCommand(BaseCommand):
                                 # Restore previous gate if necessary or easy
                                 if mmu.is_in_print() or active_unit.multigear or filament_pos != FILAMENT_POS_UNLOADED:
                                     mmu.select_gate(current_gate)
+                                    # filament_pos is machine-wide: hand back the loaded gate's
+                                    mmu.set_filament_pos_state(filament_pos, silent=True)
                                 else:
                                     # Lazy gate reselection - side effect of changed tool/gate
                                     mmu.gate_maps.ensure_ttg_match()
                                     mmu.initialize_encoder() # Encoder 0000
 
         except MmuError as ee:
-            mmu.handle_mmu_error("NFC scan for gate %d failed: %s" % (gate, str(ee)))
+            mmu.handle_mmu_error(ee.with_message("NFC scan for gate %d failed: %s" % (gate, str(ee))))

@@ -11,7 +11,7 @@
 # particular depends on MmuNfcEndstop.home_start pinning triggered=True (tag detection is
 # the trigger regardless of direction) which had never been executed.
 #
-# GEOMETRY. Model defaults: park -100, entry -50, gate/exit 0, NFC reader -80, read window
+# GEOMETRY. Model defaults: park -100, entry -150, gate/exit 0, NFC reader -80, read window
 # +/-15mm. A tag rides `offset` mm behind the filament tip, since physically the tag is on
 # the spool rather than the tip.
 #
@@ -147,6 +147,18 @@ class TestJogScanFindsTag(NfcScanTestCase):
         self.assertTrue(any('filament is loaded' in e.lower() for e in self.hh.errors),
                         self.hh.errors)
 
+    def test_scan_of_another_gate_hands_back_the_loaded_gate_and_its_position(self):
+        self.fil.attach_tag(2, TAG)
+        self.preload(0)
+        self.preload(2)
+        self.hh.mmu.select_gate(0)
+        self.hh.mmu.filament_pos = FILAMENT_POS_LOADED
+
+        self.hh.run_gcode('MMU_NFC_SCAN GATE=2')
+
+        self.assertIn('tag read', ' '.join(self.hh.console).lower())
+        self.assertEqual((self.hh.mmu.gate_selected, self.hh.mmu.filament_pos), (0, FILAMENT_POS_LOADED))
+
     def test_preload_refuses_the_current_gate_when_its_filament_is_loaded(self):
         """MMU_PRELOAD has the same invariant, including on a crossload-capable MMU."""
         self.preload(0)
@@ -236,10 +248,12 @@ class TestPreloadNfcCompound(NfcScanTestCase):
         self.hh.run_gcode('MMU_PRELOAD GATE=0')
 
     def test_compound_endstop_is_used(self):
-        self.hh.mmu.p.log_level = 4
+        records = []
+        self.addCleanup(self.hh.mmu.movement_telemetry.subscribe(records.append))
         self.preload_with_tag_before_the_gate()
-        trace = ' '.join(self.hh.console)
-        self.assertIn('preload_compound', trace,
+        self.assertTrue(any(record['event'] == 'movement_start' and record.get('homing')
+                            and 'preload_compound' in (record.get('endstop') or '')
+                            for record in records),
                       'preload did not home to a compound endstop - it silently fell '
                       'back to a plain load')
 
@@ -872,6 +886,70 @@ class TestSharedGateOccupancy(NfcScanTestCase):
         self.assertIn('gate_parking_distance', str(cm.exception))
         # The switch must not have landed half-applied with a stale positive parking distance
         self.assertEqual(self.hh.mmu.mmu_unit(0).p.gate_homing_endstop, 'encoder')
+
+class TestSharedGateOccupancyAcrossUnits(unittest.TestCase):
+    """
+    The guard must read the sensor belonging to the TARGET gate's unit, not the selected
+    gate's. This used to be check_sensor(get_qualified_endstop_name(endstop)), which was
+    unit-blind twice over: with no mmu_unit argument the name is qualified with the
+    SELECTED gate's unit, and check_sensor then strips the prefix off again and looks the
+    generic name up in active_sensors_map - itself a pointer at the selected gate's map.
+    So on a multi-unit machine the guard read the wrong unit's mmu_shared_exit entirely,
+    and would let a sweep proceed into a shared path that really was occupied.
+
+    TestSharedGateOccupancy above covers the single-unit case, where both spellings
+    resolve to the same physical switch and the bug is invisible.
+    """
+
+    def test_guard_reads_the_target_units_shared_exit(self):
+        # clone_across_units is the supported way to get a multi-unit shape; building one
+        # by hand renders unit1's sections with unit0's pins (see its docstring).
+        profile = hh_profiles.clone_across_units(
+            'two_boxes', hh_profiles.get('boxturtle_test'), ('unit0', 'unit1'))
+        hh = session(profile)
+        self.addCleanup(hh.close)
+        hh.boot(calibrate=True)
+        self.assertEqual(hh.errors, [], 'bootup was not clean')
+
+        # Select a gate on unit0, then occupy unit1's shared exit with one of ITS gates.
+        hh.mmu.select_gate(0)
+        hh.place_filament(5, position=hh.filament().layout['mmu_shared_exit'] + 5.)
+
+        self.assertTrue(hh.mmu._shared_gate_path_occupied('mmu_shared_exit', 4),
+                        "gate 4 shares unit1's occupied shared exit")
+        self.assertFalse(hh.mmu._shared_gate_path_occupied('mmu_shared_exit', 0),
+                         "gate 0 is on unit0, whose shared exit is clear")
+
+
+class TestScanKeepsFilamentGripped(unittest.TestCase):
+    """A full scan sweep on the shipped window never pulls filament out of the entry switch."""
+
+    def test_entry_stays_covered_through_the_sweep(self):
+        for name in ('qidi', 'ercf_vvd'):
+            with self.subTest(profile=name):
+                hh = session(name, virtual_nfc=True)
+                self.addCleanup(hh.close)
+                hh.boot()
+                fil = hh.filament()
+                mmu = hh.mmu
+                gate = next(g for g in range(mmu.num_gates)
+                            if mmu.mmu_unit(g).nfc_manager is not None
+                            and mmu.mmu_unit(g).nfc_manager.has_gate_nfc_reader(g))
+                hh.place_filament(gate, position=-40.)
+                hh.run_gcode('MMU_PRELOAD GATE=%d' % gate)
+
+                entry = []
+                advance = fil.advance
+
+                def traced(*args, **kwargs):
+                    result = advance(*args, **kwargs)
+                    entry.append(fil.triggered('mmu_entry_%d' % gate))
+                    return result
+                fil.advance = traced
+                hh.run_gcode('MMU_NFC_SCAN GATE=%d' % gate)
+
+                self.assertTrue(entry, 'the scan did not move the filament')
+                self.assertTrue(all(entry), 'the scan pulled filament out of the entry switch')
 
 
 if __name__ == '__main__':

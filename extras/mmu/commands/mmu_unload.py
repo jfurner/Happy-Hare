@@ -45,7 +45,8 @@ class MmuUnloadCommand(UnloadEjectMixin, BaseCommand):
             help_brief=self.HELP_BRIEF,
             help_params=self.HELP_PARAMS,
             help_supplement=self.HELP_SUPPLEMENT,
-            category=CATEGORY_GENERAL
+            category=CATEGORY_GENERAL,
+            toolchange=True
         )
 
     def _run(self, gcmd):
@@ -66,5 +67,6 @@ class MmuUnloadCommand(UnloadEjectMixin, BaseCommand):
 
                     self._handle_unload(gcmd)
 
-        except MmuError as ee:
-            mmu.handle_mmu_error("%s.\nOccurred when unloading tool" % str(ee))
+        except (MmuError, mmu.printer.command_error) as ee:
+            ee = mmu.mmu_error_from(ee)
+            mmu.handle_mmu_error(ee.with_context("Occurred when unloading tool"))

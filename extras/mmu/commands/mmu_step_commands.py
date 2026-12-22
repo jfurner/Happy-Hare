@@ -37,10 +37,12 @@ class MmuStepLoadGateCommand(BaseCommand):
     HELP_BRIEF = "User composable loading step: Move filament from gate to start of bowden"
     HELP_PARAMS = (
         f"{CMD}: {HELP_BRIEF}\n"
+        + "TARGET = mm   Optional signed position from gate endstop after homing (starts parked)\n"
     )
     HELP_SUPPLEMENT = (
         "Examples:\n"
         + f"{CMD} ...Load filament from the gate to the start of the bowden (used in custom load sequences)\n"
+        + f"{CMD} TARGET=45 ...Home then position 45mm past the endstop, compensating encoder overshoot; abort on failure\n"
     )
 
     def __init__(self, mmu):
@@ -49,12 +51,29 @@ class MmuStepLoadGateCommand(BaseCommand):
 
     def _run(self, gcmd):
         mmu = self.mmu
+        target = gcmd.get_float('TARGET', None)
 
         try:
+            if target is not None:
+                if not mmu.is_enabled or mmu.gate_selected < 0:
+                    raise MmuError("TARGET requires an enabled MMU with a selected gate")
+                if mmu.filament_pos != FILAMENT_POS_UNLOADED:
+                    raise MmuError("TARGET requires filament parked in the selected gate")
+                if mmu._shared_gate_path_occupied(mmu.mmu_unit().p.gate_homing_endstop, mmu.gate_selected):
+                    raise MmuError("Cannot load to TARGET: shared gate path is occupied")
             with mmu.wrap_sync_gear_to_extruder():
-                mmu._load_gate()
+                if target is None:
+                    mmu._load_gate()
+                else:
+                    overshoot = mmu._load_gate(home_to_edge=True)
+                    # A short target can require retracting after encoder pickup.
+                    mmu.move_filament("Position from gate endstop", target - overshoot)
+                    mmu.movequeue_wait() # Finish positioning before a following cutter command.
         except MmuError as ee:
-            mmu.handle_mmu_error("_MMU_STEP_LOAD_GATE: %s" % str(ee))
+            if target is not None:
+                # A caller such as the cutter must not continue after failed homing.
+                raise gcmd.error("_MMU_STEP_LOAD_GATE: %s" % str(ee)) from ee
+            mmu.handle_mmu_error(ee.with_message("_MMU_STEP_LOAD_GATE: %s" % str(ee)))
 
 
 class MmuStepUnloadGateCommand(BaseCommand):
@@ -79,11 +98,12 @@ class MmuStepUnloadGateCommand(BaseCommand):
         mmu = self.mmu
 
         full = bool(gcmd.get_int('FULL', 0, minval=0, maxval=1))
+        homing_buffer, mmu.step_unload_homing_buffer = mmu.step_unload_homing_buffer, 0.
         try:
             with mmu.wrap_sync_gear_to_extruder():
-                mmu._unload_gate(extra_homing=None if full else 0.)
+                mmu._unload_gate(extra_homing=None if full else homing_buffer)
         except MmuError as ee:
-            mmu.handle_mmu_error("_MMU_STEP_UNLOAD_GATE: %s" % str(ee))
+            mmu.handle_mmu_error(ee.with_message("_MMU_STEP_UNLOAD_GATE: %s" % str(ee)))
 
 
 class MmuStepLoadBowdenCommand(BaseCommand):
@@ -114,7 +134,7 @@ class MmuStepLoadBowdenCommand(BaseCommand):
             with mmu.wrap_sync_gear_to_extruder():
                 mmu._load_bowden(length, start_pos=start_pos)
         except MmuError as ee:
-            mmu.handle_mmu_error("_MMU_STEP_LOAD_BOWDEN: %s" % str(ee))
+            mmu.handle_mmu_error(ee.with_message("_MMU_STEP_LOAD_BOWDEN: %s" % str(ee)))
 
 
 class MmuStepUnloadBowdenCommand(BaseCommand):
@@ -138,12 +158,13 @@ class MmuStepUnloadBowdenCommand(BaseCommand):
     def _run(self, gcmd):
         mmu = self.mmu
 
-        length = gcmd.get_float('LENGTH', mmu._get_bowden_length(mmu.gate_selected))
+        length = gcmd.get_float('LENGTH', None, minval=0.)
+        start_pos, mmu.step_unload_overshoot = mmu.step_unload_overshoot, 0.
         try:
             with mmu.wrap_sync_gear_to_extruder():
-                mmu._unload_bowden(length)
+                _, mmu.step_unload_homing_buffer = mmu._unload_bowden(length, start_pos=start_pos)
         except MmuError as ee:
-            mmu.handle_mmu_error("_MMU_STEP_UNLOAD_BOWDEN: %s" % str(ee))
+            mmu.handle_mmu_error(ee.with_message("_MMU_STEP_UNLOAD_BOWDEN: %s" % str(ee)))
 
 
 class MmuStepHomeExtruderCommand(BaseCommand):
@@ -169,7 +190,7 @@ class MmuStepHomeExtruderCommand(BaseCommand):
             with mmu.wrap_sync_gear_to_extruder():
                 mmu._home_to_extruder(mmu.mmu_unit().p.extruder_homing_max)
         except MmuError as ee:
-            mmu.handle_mmu_error("_MMU_STEP_HOME_EXTRUDER: %s" % str(ee))
+            mmu.handle_mmu_error(ee.with_message("_MMU_STEP_HOME_EXTRUDER: %s" % str(ee)))
 
 
 class MmuStepLoadToolheadCommand(BaseCommand):
@@ -198,7 +219,7 @@ class MmuStepLoadToolheadCommand(BaseCommand):
             with mmu.wrap_sync_gear_to_extruder():
                 mmu._load_extruder(extruder_only)
         except MmuError as ee:
-            mmu.handle_mmu_error("_MMU_STEP_LOAD_TOOLHEAD: %s" % str(ee))
+            mmu.handle_mmu_error(ee.with_message("_MMU_STEP_LOAD_TOOLHEAD: %s" % str(ee)))
 
 
 class MmuStepUnloadToolheadCommand(BaseCommand):
@@ -209,6 +230,7 @@ class MmuStepUnloadToolheadCommand(BaseCommand):
         f"{CMD}: {HELP_BRIEF}\n"
         + "EXTRUDER_ONLY   = [0|1] Extruder only unload (e.g. when in bypass)\n"
         + "PARK_POS        = mm    The starting position of the filament in extruder (after tip forming / retraction)\n"
+        + "CUT_FRAGMENT    = mm    Length cut off by tip cutting, used to detect a missed cut (default: current unload's)\n"
     )
     HELP_SUPPLEMENT = (
         "Examples:\n"
@@ -226,6 +248,7 @@ class MmuStepUnloadToolheadCommand(BaseCommand):
 
         extruder_only = bool(gcmd.get_int('EXTRUDER_ONLY', 0))
         park_pos = gcmd.get_float('PARK_POS', -mmu.drive().get_filament_position())
+        cut_fragment = gcmd.get_float('CUT_FRAGMENT', mmu.unload_cut_fragment, minval=0.)
         try:
             with mmu.wrap_sync_gear_to_extruder():
                 park_pos = min(
@@ -233,9 +256,9 @@ class MmuStepUnloadToolheadCommand(BaseCommand):
                     max(0, park_pos)
                 )
                 mmu.drive().set_filament_position(-park_pos)
-                mmu._unload_extruder(extruder_only=extruder_only)
+                _, mmu.step_unload_overshoot, _ = mmu._unload_extruder(extruder_only=extruder_only, cut_fragment=cut_fragment)
         except MmuError as ee:
-            mmu.handle_mmu_error("_MMU_STEP_UNLOAD_TOOLHEAD: %s" % str(ee))
+            mmu.handle_mmu_error(ee.with_message("_MMU_STEP_UNLOAD_TOOLHEAD: %s" % str(ee)))
 
 
 class MmuStepHomingMoveCommand(MoveMixin, BaseCommand):
@@ -268,7 +291,7 @@ class MmuStepHomingMoveCommand(MoveMixin, BaseCommand):
                     allow_bypass=allow_bypass
                 )
         except MmuError as ee:
-            mmu.handle_mmu_error("_MMU_STEP_HOMING_MOVE: %s" % str(ee))
+            mmu.handle_mmu_error(ee.with_message("_MMU_STEP_HOMING_MOVE: %s" % str(ee)))
 
 
 class MmuStepMoveCommand(MoveMixin, BaseCommand):
@@ -301,7 +324,7 @@ class MmuStepMoveCommand(MoveMixin, BaseCommand):
                     allow_bypass=allow_bypass
                 )
         except MmuError as ee:
-            mmu.handle_mmu_error("_MMU_STEP_MOVE: %s" % str(ee))
+            mmu.handle_mmu_error(ee.with_message("_MMU_STEP_MOVE: %s" % str(ee)))
 
 
 class MmuStepSetFilamentCommand(BaseCommand):

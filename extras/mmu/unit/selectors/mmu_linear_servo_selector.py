@@ -35,6 +35,7 @@ import logging, traceback
 from ....homing             import Homing, HomingMove
 
 # Happy Hare imports
+from ...telemetry.selector import move_selector_servo
 from ...mmu_constants       import *
 from ...mmu_utils           import MmuError
 from ...commands            import register_command
@@ -78,6 +79,7 @@ class LinearServoSelector(LinearSelector):
     and supporting the additional servo-related commands and behaviors.
     """
     PARAMS_CLS = LinearServoSelectorParameters
+    can_measure_spring = True
 
     def __init__(self, config, mmu_unit, params):
         super().__init__(config, mmu_unit, params)
@@ -157,7 +159,7 @@ class LinearSelectorServo:
 
         self.params = self.p = selector.p
 
-        # Default to config angles. This will be overrided by calibration in connect()
+        # Default to config angles. This will be overridden by calibration in connect()
         self.servo_angles = {
             'down': self.p.servo_down_angle,
             'up': self.p.servo_up_angle,
@@ -207,7 +209,7 @@ class LinearSelectorServo:
 
 
     def _set_servo_angle(self, angle):
-        self.servo.set_position(angle=angle, duration=None if self.p.servo_always_active else self.p.servo_duration)
+        move_selector_servo(self, angle=angle, duration=None if self.p.servo_always_active else self.p.servo_duration)
         self.servo_angle = angle
         self.servo_state = SERVO_UNKNOWN_STATE
 
@@ -238,13 +240,13 @@ class LinearSelectorServo:
 
         self.mmu.movequeue_wait() # Probably not necessary
         initial_encoder_position = self.mmu.get_encoder_distance(dwell=None)
-        self.servo.set_position(angle=self.servo_angles['down'], duration=None if self.p.servo_active_down or self.p.servo_always_active else self.p.servo_duration)
+        move_selector_servo(self, angle=self.servo_angles['down'], duration=None if self.p.servo_active_down or self.p.servo_always_active else self.p.servo_duration)
 
         if self.servo_angle != self.servo_angles['down'] and buzz_gear and self.p.servo_buzz_gear_on_down > 0:
             # Very important that suppress_grip_change=True to avoid infinite recursion and burn out servo
             for _ in range(self.p.servo_buzz_gear_on_down):
-                self.mmu.move_filament(None, 0.8, speed=25, accel=self.mmu_unit.p.gear_buzz_accel, encoder_dwell=None, speed_override=False, suppress_grip_change=True)
-                self.mmu.move_filament(None, -0.8, speed=25, accel=self.mmu_unit.p.gear_buzz_accel, encoder_dwell=None, speed_override=False, suppress_grip_change=True)
+                self.mmu.move_filament("Engaging mmu gear", 0.8, speed=25, accel=self.mmu_unit.p.gear_buzz_accel, encoder_dwell=None, speed_override=False, suppress_grip_change=True)
+                self.mmu.move_filament("Engaging mmu gear", -0.8, speed=25, accel=self.mmu_unit.p.gear_buzz_accel, encoder_dwell=None, speed_override=False, suppress_grip_change=True)
             self.mmu.movequeue_dwell(max(self.p.servo_dwell, self.p.servo_duration, 0))
 
         self.servo_angle = self.servo_angles['down']
@@ -259,7 +261,7 @@ class LinearSelectorServo:
         self.mmu.log_trace("Setting servo to move (filament hold) position at angle: %d" % self.servo_angles['move'])
         if self.servo_angle != self.servo_angles['move']:
             self.mmu.movequeue_wait()
-            self.servo.set_position(angle=self.servo_angles['move'], duration=None if self.p.servo_always_active else self.p.servo_duration)
+            move_selector_servo(self, angle=self.servo_angles['move'], duration=None if self.p.servo_always_active else self.p.servo_duration)
             self.mmu.movequeue_dwell(max(self.p.servo_dwell, self.p.servo_duration, 0))
             self.servo_angle = self.servo_angles['move']
             self.servo_state = SERVO_MOVE_STATE
@@ -280,7 +282,7 @@ class LinearSelectorServo:
             self.mmu.movequeue_wait()
             if measure:
                 initial_encoder_position = self.mmu.get_encoder_distance(dwell=None)
-            self.servo.set_position(angle=self.servo_angles['up'], duration=None if self.p.servo_always_active else self.p.servo_duration)
+            move_selector_servo(self, angle=self.servo_angles['up'], duration=None if self.p.servo_always_active else self.p.servo_duration)
             self.mmu.movequeue_dwell(max(self.p.servo_dwell, self.p.servo_duration, 0))
             if measure:
                 # Report on spring back in filament then revert counter
@@ -295,7 +297,7 @@ class LinearSelectorServo:
 
     # De-energize servo if 'servo_always_active' or 'servo_active_down' are being used
     def servo_off(self):
-        self.servo.set_position(width=0, duration=None)
+        move_selector_servo(self, width=0, duration=None)
 
 
     def get_filament_grip_state(self):
@@ -320,11 +322,11 @@ class LinearSelectorServo:
         move = (high - low) / 4
         duration=None if self.p.servo_always_active else self.p.servo_duration
 
-        self.servo.set_position(angle=mid, duration=duration)
+        move_selector_servo(self, angle=mid, duration=duration)
         self.mmu.movequeue_dwell(max(self.p.servo_duration, 0.5))
-        self.servo.set_position(angle=(mid - move), duration=duration)
+        move_selector_servo(self, angle=(mid - move), duration=duration)
         self.mmu.movequeue_dwell(max(self.p.servo_duration, 0.5))
-        self.servo.set_position(angle=(mid + move), duration=duration)
+        move_selector_servo(self, angle=(mid + move), duration=duration)
         self.mmu.movequeue_dwell(max(self.p.servo_duration, 0.5))
         self.mmu.movequeue_wait()
 
@@ -348,6 +350,9 @@ class LinearSelectorServo:
                      "Down" if self.servo_state == SERVO_DOWN_STATE else
                      "Move" if self.servo_state == SERVO_MOVE_STATE else
                      "Unknown",
+            'grip': "Gripped"  if self.servo_state == SERVO_DOWN_STATE else
+                    "Released" if self.servo_state in (SERVO_UP_STATE, SERVO_MOVE_STATE) else
+                    "Unknown",
         }
 
 

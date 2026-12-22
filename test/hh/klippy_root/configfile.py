@@ -5,14 +5,14 @@
 # validates ~200 tunables through this API (MmuUnitParameters, MmuMachineParameters,
 # via the reflective _SourceAdapter in extras/mmu/mmu_base_parameters.py), so a fake
 # that quietly ignored a limit would turn every config-validation test into a no-op.
-# For the same reason the getters do NOT absorb **kwargs - an unrecognised keyword
+# For the same reason the getters do NOT absorb **kwargs - an unrecognized keyword
 # raises, so a Klipper API change surfaces instead of being swallowed.
 #
 # `fileconfig` is a genuine mutable RawConfigParser because four HH sites mutate it
 # in place and must keep working:
 #   extras/mmu/unit/mmu_leds.py:32-35        add_section/getsection/remove_section to
 #                                            build a real led.LEDHelper
-#   extras/mmu_led_effect.py:107-113         synthesises [_led_effect ...] sections
+#   extras/mmu_led_effect.py:107-113         synthesizes [_led_effect ...] sections
 #   extras/mmu/unit/mmu_extruder_wrapper.py:67-69,96-98
 #                                            removes then restores [extruder] options
 #   extras/mmu/mmu_unit.py:277-292           fileconfig.set to share gear/TMC params
@@ -185,6 +185,8 @@ class PrinterConfig:
         self.status_raw_config = {}
         self.status_save_pending = {}
         self.status_settings = {}
+        self.access_tracking = None   # Shared with the ConfigWrapper; Klipper builds settings from it
+        self._settings_size = -1
         self.status_warnings = []
         self.save_config_pending = False
         self.deprecated = {}
@@ -203,9 +205,17 @@ class PrinterConfig:
     def remove_section(self, section):
         self.set_values[(section, None)] = 'REMOVED'
 
+    def _build_settings(self):
+        if self.access_tracking is not None and len(self.access_tracking) != self._settings_size:
+            self._settings_size = len(self.access_tracking)
+            self.status_settings = {}
+            for (section, option), value in self.access_tracking.items():
+                self.status_settings.setdefault(section, {})[option] = value
+        return self.status_settings
+
     def get_status(self, eventtime):
         return {'config': self.status_raw_config,
-                'settings': self.status_settings,
+                'settings': self._build_settings(),
                 'warnings': self.status_warnings,
                 'save_config_pending': self.save_config_pending,
                 'save_config_pending_items': self.status_save_pending}

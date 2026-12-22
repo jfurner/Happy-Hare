@@ -1,18 +1,11 @@
-# klippy/extras/mmu/unit/nfc/rc522_driver.py
+# Happy Hare MMU Software
+# RC522 SPI reader driver
 #
-# EMU NFC Gate Reader — RC522 SPI driver
-# Version 1.0.0  |  2026-04-14
 # Copyright (C) 2026  WoodWorker
-# SPDX-License-Identifier: GPL-3.0-or-later
 #
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
+# Goal: Communicate with the RC522 chip over SPI using Klipper's MCU_SPI interface
 #
-# ─────────────────────────────────────────────────────────────────────────────
-# RC522 NFC reader driver — communicates with the RC522 chip over SPI using
-# Klipper's MCU_SPI interface.
+# Based on the EMU NFC Gate Reader RC522 SPI driver, v1.0.0 (2026-04-14).
 #
 # Integration model
 # ─────────────────
@@ -43,6 +36,14 @@
 #   next segment of a drip-homing move.  sleep_fn defaults to time.sleep(),
 #   which *does* block the reactor: reactor-thread callers must pass
 #   reactor.pause (MmuNfcReader injects self._reactor_sleep).
+#
+# (\_/)
+# ( *,*)
+# (")_(") Happy Hare Ready
+#
+# This file may be distributed under the terms of the GNU GPLv3 license, or
+# (at your option) any later version.
+#
 
 
 import time
@@ -201,7 +202,7 @@ class RC522Driver:
         return val
 
     # ─────────────────────────────────────────────────────────────────────────
-    # Initialisation
+    # Initialization
     # ─────────────────────────────────────────────────────────────────────────
 
     _INIT_ATTEMPTS = 3          # As PN532's _wake_pn532; a soft reset per attempt
@@ -677,6 +678,22 @@ class RC522Driver:
         }
 
     def _select_iso14443a_target(self, timeout=None):
+        # A tag is never halted after a read, so the tag selected by the
+        # previous read is still ACTIVE and ignores this REQA: back-to-back
+        # reads of a tag that has not moved alternate between found and not
+        # found. Power-cycling the field puts every tag in range back in IDLE,
+        # so each read starts the same way.
+        try:
+            tx = self._read(_TxControlReg)
+            self._write(_TxControlReg, tx & ~0x03)
+            self._sleep(0.002)
+            self._write(_TxControlReg, tx | 0x03)
+            self._sleep(0.005)
+        except Exception:
+            try:
+                self._write(_TxControlReg, self._read(_TxControlReg) | 0x03)
+            except Exception:
+                pass
         req = self._request_a(timeout=timeout)
         if req is None:
             return None
@@ -913,6 +930,9 @@ class RC522Driver:
                 i += 1
                 continue
             if tlv_type == 0xFE:
+                return None
+            # Not a valid TLV type, so not NDEF (e.g. TigerTag): don't cut the read short
+            if tlv_type not in (0x01, 0x02, 0x03, 0xFD):
                 return None
             if i + 1 >= data_len:
                 return None

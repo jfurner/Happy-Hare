@@ -23,6 +23,7 @@ import logging
 from typing                 import Sequence
 
 # Happy Hare imports
+from ...telemetry.selector import selector_move, finish_selector_move, home_selector_rail
 from ...mmu_constants       import *
 from ...mmu_utils           import MmuError
 from ...commands            import register_command
@@ -249,9 +250,21 @@ class LinearSelector(PhysicalSelector):
     def _select_gate(self, lgate):
         super()._select_gate(lgate) # Important because LinearMultiGear*Selector inherits from this class
 
+        position = self._gate_position(lgate)
+
+        # Already selected and in position: don't release the servo and regrip for a zero-length move.
+        # Touch moves still run because they detect filament blockage in the gate
+        if (
+            position is not None
+            and self.mmu.gate_selected == self._logical_gate(lgate)
+            and self.mmu._next_gate is None
+            and not self.use_touch_move()
+            and abs(self.selector_stepper.commanded_pos - position) < 0.01
+        ):
+            return
+
         with self.mmu.wrap_action(ACTION_SELECTING):
             self.filament_hold_move()
-            position = self._gate_position(lgate)
             if position is not None:
                 self._select_position(position)
 
@@ -320,7 +333,7 @@ class LinearSelector(PhysicalSelector):
         homed = False
 
         try:
-            traveled = self.selector_stepper.do_home_rail()
+            traveled = home_selector_rail(self)
             homed = True
 
         except self.printer.command_error:
@@ -536,7 +549,7 @@ class LinearSelector(PhysicalSelector):
         self.filament_hold_move()
 
         try:
-            self.selector_stepper.do_home_rail()
+            home_selector_rail(self)
             self.is_homed = True
             self.var_manager.set(VARS_MMU_SELECTOR_LAST_POS, 0, namespace=self.mmu_unit.name)
 
@@ -570,7 +583,7 @@ class LinearSelector(PhysicalSelector):
                             found = self.mmu.check_filament_in_gate()
                             if not found:
                                 # Push filament into view of the gate endstop
-                                _,_,measured,_ = self.mmu.move_filament("Locating filament", self.mmu_unit.p.gate_parking_distance + self.mmu_unit.p.gate_endstop_to_encoder + 10.)
+                                _,_,measured,_ = self.mmu.move_filament("Locating filament", -self.mmu_unit.p.gate_parking_distance + max(0., self.mmu_unit.p.gate_endstop_to_encoder) + 10.)
                                 if self.mmu_unit.has_encoder() and measured < self.mmu_unit.encoder.movement_min():
                                     raise MmuError("Unblocking selector failed because unable to move filament to clear")
 
@@ -627,71 +640,65 @@ class LinearSelector(PhysicalSelector):
 
         pos = self.selector_stepper.commanded_pos
 
-        if homing_move != 0:
-            # Check for valid endstop
-            if endstop_name is None:
-                if self.selector_stepper.rail.get_endstops() is None:
-                    self.mmu.log_error("No selector endstops configured")
-                    return self.selector_stepper.commanded_pos, False
+        with selector_move(self, trace_str, pos, new_pos, speed, accel, wait, homing_move, endstop_name) as outcome:
+            if homing_move != 0:
+                # Check for valid endstop
+                if endstop_name is None:
+                    if self.selector_stepper.rail.get_endstops() is None:
+                        self.mmu.log_error("No selector endstops configured")
+                        outcome.update(status='error', homed=False, error='Invalid selector endstop')
+                        return self.selector_stepper.commanded_pos, False
+                else:
+                    if self.selector_stepper.rail.get_extra_endstop(endstop_name) is None:
+                        self.mmu.log_error(f"Endstop '{endstop_name}' not found")
+                        outcome.update(status='error', homed=False, error='Invalid selector endstop')
+                        return self.selector_stepper.commanded_pos, False
+
+                home_result = {
+                    'halt_pos': pos,
+                    'trig_pos': pos,
+                }
+                homed = True
+
+                try:
+                    home_result = self.selector_stepper.do_homing_move(
+                        new_pos,
+                        speed,
+                        accel,
+                        probe_pos=True,
+                        triggered=(homing_move > 0),
+                        check_trigger=True,
+                        endstop_name=endstop_name,
+                    )
+
+                    if self.selector_stepper.rail.is_endstop_virtual(endstop_name):
+                        # Try to infer move completion if using Stallguard
+                        delta = abs(new_pos - home_result['trig_pos'])
+                        if delta < 1.0:
+                            homed = False
+                            self.mmu.log_trace("Truing selector %.4fmm to %.2fmm" % (delta, new_pos))
+                            self.selector_stepper.do_move(new_pos, speed, accel)
+
+                except self.printer.command_error as exc:
+                    outcome['error'] = str(exc)
+                    homed = False
+                finally:
+                    self.mmu.toolhead.flush_step_generation() # TTC mitigation when homing move + regular + get_last_move_time() in close succession
+
+                actual = home_result['halt_pos'] - pos
+
             else:
-                if self.selector_stepper.rail.get_extra_endstop(endstop_name) is None:
-                    self.mmu.log_error(f"Endstop '{endstop_name}' not found")
-                    return self.selector_stepper.commanded_pos, False
-
-            home_result = {
-                'halt_pos': pos,
-                'trig_pos': pos,
-            }
-            homed = True
-
-            try:
-                home_result = self.selector_stepper.do_homing_move(
-                    new_pos,
-                    speed,
-                    accel,
-                    probe_pos=True,
-                    triggered=(homing_move > 0),
-                    check_trigger=True,
-                    endstop_name=endstop_name,
-                )
-
-                if self.selector_stepper.rail.is_endstop_virtual(endstop_name):
-                    # Try to infer move completion if using Stallguard
-                    delta = abs(new_pos - home_result['trig_pos'])
-                    if delta < 1.0:
-                        homed = False
-                        self.mmu.log_trace("Truing selector %.4fmm to %.2fmm" % (delta, new_pos))
-                        self.selector_stepper.do_move(new_pos, speed, accel)
-
-            except self.printer.command_error:
                 homed = False
-            finally:
-                self.mmu.toolhead.flush_step_generation() # TTC mitigation when homing move + regular + get_last_move_time() in close succession
+                self.selector_stepper.do_move(new_pos, speed, accel)
 
-            actual = home_result['halt_pos'] - pos
-            result = f"HOMED actual halt_pos={home_result['halt_pos']:.2f}, trig_pos={home_result['trig_pos']:.2f}" if homed else "DID NOT HOME"
-            self.mmu.log_stepper(
-                f"SELECTOR HOMING MOVE: requested position={new_pos:.1f}, "
-                f"speed={speed:.1f}, accel={accel:.1f}, "
-                f"endstop_name={endstop_name} >> {result} (actual_delta: {actual:.1f})"
-            )
+                actual = self.selector_stepper.commanded_pos - pos
 
-        else:
-            homed = False
-            self.selector_stepper.do_move(new_pos, speed, accel)
+                self.mmu.toolhead.flush_step_generation() # TTC mitigation
+                if wait:
+                    self.mmu.movequeue_wait()
 
-            actual = self.selector_stepper.commanded_pos - pos
-            self.mmu.log_stepper(
-                f"SELECTOR MOVE: requested position={new_pos:.1f}, "
-                f"speed={speed:.1f}, accel={accel:.1f}, actual_delta={actual:.1f}"
-            )
-
-            self.mmu.toolhead.flush_step_generation() # TTC mitigation
-            if wait:
-                self.mmu.movequeue_wait()
-
-        return self.selector_stepper.commanded_pos, homed
-
+            finish_selector_move(self, outcome, actual, homed, homing_move, wait)
+            return self.selector_stepper.commanded_pos, homed
 
     def _restore_position(self, position):
         self.selector_stepper.do_set_position(position)
@@ -762,6 +769,7 @@ class MmuCalibrateSelectorCommand(BaseCommand):
         if not isinstance(selector, LinearSelector):
             self.mmu.log_error("Operation not possible on this selector type (LinearSelector only)")
             return
+        if self.check_if_bypass(): return # Calibration can change the bypass owner and reselects a gate
 
         reset = bool(gcmd.get_int('RESET', 0, minval=0, maxval=1))
         save = bool(gcmd.get_int('SAVE', 1, minval=0, maxval=1))
@@ -777,6 +785,7 @@ class MmuCalibrateSelectorCommand(BaseCommand):
         min_gate, max_gate = mmu_unit.gate_bounds()
 
         if reset:
+            reselect_bypass = mmu.unselect_bypass_before_calibration()
             selector.selector_offsets = [-1] * mmu_unit.num_gates
             selector.bypass_offset = -1
             selector.var_manager.set(VARS_MMU_SELECTOR_OFFSETS, selector.selector_offsets, namespace=mmu_unit.name)
@@ -784,11 +793,14 @@ class MmuCalibrateSelectorCommand(BaseCommand):
             gate_str = "gates %d-%d" % (min_gate, max_gate)
             mmu.log_always("Reset selector calibration on %s for %s" % (mmu_unit.name, gate_str))
             selector.calibrator.mark_not_calibrated(CALIBRATED_SELECTOR)
+            if reselect_bypass:
+                mmu.reselect_bypass_after_calibration()
             return
 
         if selector.check_if_unit_loaded(): return
 
-        if gate is not None and not mmu_unit.manages_gate(gate):
+        # A bypass position can be calibrated on any unit, even one that doesn't own the bypass
+        if gate is not None and gate != TOOL_GATE_BYPASS and not mmu_unit.manages_gate(gate):
             raise gcmd.error("Gate %d is not managed by %s (range=%d-%d)" % (gate, mmu_unit.name, min_gate, max_gate))
 
         pos_str = "position"
@@ -801,6 +813,8 @@ class MmuCalibrateSelectorCommand(BaseCommand):
            gate_str = "bypass"
         else:
            gate_str = "gate %d" % gate
+
+        reselect_bypass = (gate is None or gate == TOOL_GATE_BYPASS) and mmu.unselect_bypass_before_calibration()
 
         mmu.log_always("Calibrating selector %s on %s for %s..." % (pos_str, mmu_unit.name, gate_str))
 
@@ -829,6 +843,9 @@ class MmuCalibrateSelectorCommand(BaseCommand):
                     selector.disable_motors()
 
         except MmuError as ee:
-            mmu.handle_mmu_error(str(ee))
+            mmu.handle_mmu_error(ee)
         finally:
             mmu.calibrating = False
+
+        if reselect_bypass:
+            mmu.reselect_bypass_after_calibration()

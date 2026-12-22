@@ -1,9 +1,10 @@
 # This module's purpose is to set the toolhead type and defaults for
 # associated dimensional parameters:
 #
-#   MMU_SHARED_TOOLHEAD - Currently not dynamically set (see gen-kconfig-options idea in build.py)
+#   MMU_SHARED_TOOLHEAD - Currently not dynamically set
 #
 #   PARAM_TOOLHEAD_TYPE
+#   PARAM_TOOLHEAD_DISPLAY_NAME
 #   PARAM_TOOLHEAD
 #   PARAM_TOOLHEAD_EXTRUDER_TO_NOZZLE
 #   PARAM_TOOLHEAD_SENSOR_TO_NOZZLE
@@ -30,7 +31,8 @@ choice CHOICE_TOOLHEAD_TYPE
     If your toolhead appears in this list you are lucky and can benefit from tuned values
     from others. It is still recommended you learn how to measure and calibrate your own
     because of the number of modifications and versions of hardware. If you are unsure,
-    just select the default and perform calibration as described in the wiki
+    just select the default and perform calibration as described in the Toolhead Calibration doc:
+    https://moggieuk.github.io/Happy-Hare-Doc/Calibration-Toolhead/
 
   rsource "Kconfig.*"
 
@@ -51,3 +53,9 @@ choice CHOICE_TOOLHEAD_TYPE
   endif
 
 endchoice
+
+# Prompt is in the "Toolhead sensors/settings" menu
+config PARAM_TOOLHEAD_DISPLAY_NAME
+  string
+  default "" if CHOICE_TOOLHEAD_TYPE_OTHER
+  default PARAM_TOOLHEAD_TYPE

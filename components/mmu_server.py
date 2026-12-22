@@ -12,6 +12,9 @@
 # RFID Spool auto-create
 # Copyright (C) 2026 lameandboard
 #
+# Orcaslicer Color Mixing Support
+# Copyright (C) 2026 lanpartyceo <@kaemar (discord)>
+#
 # Happy Hare's Moonraker component. It runs inside Moonraker (not Klipper) and
 # performs two largely independent jobs:
 # 
@@ -57,8 +60,8 @@
 #
 from __future__ import annotations
 import json
-import logging, os, sys, re, time, asyncio
-import runpy, argparse, shutil, traceback, tempfile, filecmp
+import logging, os, sys, re, time, asyncio, signal
+import runpy, argparse, traceback, filecmp
 import urllib.parse
 from typing import (
     TYPE_CHECKING,
@@ -89,6 +92,10 @@ MIN_SM_VER       = (0, 18, 1)
 
 PRINTER_NAME_HEADER = 'X-Printer-Name'  # sent with every request to the configured Spoolman server
 
+LIVE_DETAIL_KEYS = ('material', 'color', 'name', 'temp', 'bed_temp', 'vendor', 'filament_id', 'rfids') # Forwarded to Klipper; weight isn't
+LIVE_OWN_WRITE_WINDOW = 5.0        # Seconds to ignore Spoolman events for a spool Happy Hare just wrote (its own echo)
+LIVE_RETRY_MAX = 60.0              # Longest wait between live-update reconnect attempts
+LIVE_PING_INTERVAL = 30.0          # Seconds between websocket pings (and to wait for a pong) to detect a dead connection
 NFC_UID_MISS_TTL = 10.0            # Seconds to remember a UID that isn't in Spoolman (avoids re-querying on every scan)
 
 # ─── RFID spool auto-create: SpoolmanDB reference data + offline fallbacks ─────
@@ -99,12 +106,24 @@ NFC_UID_MISS_TTL = 10.0            # Seconds to remember a UID that isn't in Spo
 SPOOLMANDB_MATERIALS_URL = "https://donkie.github.io/SpoolmanDB/materials.json"
 SPOOLMANDB_BAMBU_URL     = "https://donkie.github.io/SpoolmanDB/filaments/bambulab.json"
 
+# TigerTag's registry (CC0). With nfc_tigertag_registry on (one printer-wide setting), copies of its ID
+# tables are kept in mmu/optional/tigertag beside Klipper's config file, which Klipper adds to its
+# built-in tables at startup (tag_parser.load_tigertag_registry). Which tables, from where, and what a row must
+# satisfy is defined once in the schema module shared with the parser and the table generator.
+# It lives in the Klipper tree, so it is loaded by path from this file's real (linked) location
+TIGERTAG_SCHEMA = os.path.join("extras", "mmu", "unit", "nfc", "tigertag_registry.py")
+TIGERTAG_DB_NAMESPACE = "mmu_server"
+TIGERTAG_DB_KEY = "tigertag_registry" # Last nfc_tigertag_registry seen from Klipper, so a restart needn't wait for it
+TIGERTAG_REFRESH = 24 * 3600       # Seconds between registry checks
+TIGERTAG_RETRY = 3600              # Seconds before retrying a check that failed
+
 DENSITY_FALLBACK = {               # g/cm³, used when SpoolmanDB is unreachable
     "pla": 1.24, "pla+": 1.24, "abs": 1.04, "petg": 1.27, "nylon": 1.52,
     "pa": 1.52, "tpu": 1.21, "flexible": 1.21, "asa": 1.05, "pc": 1.30,
     "hips": 1.03, "pva": 1.23, "tpe": 1.21, "peek": 1.32, "pei": 1.27, "pom": 1.41,
 }
 DENSITY_DEFAULT        = 1.24      # PLA - safe default for unknown materials
+SPOOLMANDB_COLOR_DISTANCE = 60     # Max RGB distance for a SpoolmanDB colour to match a tag colour
 DEFAULT_SPOOL_WEIGHT_G = 1000      # Net filament weight when the tag doesn't supply one
 
 TAG_FORMAT_BRANDS = {              # Brand deduced from parser tag_format when the tag has none
@@ -142,10 +161,29 @@ class _SpoolmanHeaderHttpClient:
         return await self._http_client.get(url, headers=self._inject(url, headers), **kwargs)
 
     async def post(self, url, body=None, headers=None, **kwargs):
-        return await self._http_client.post(url, body=body, headers=self._inject(url, headers), **kwargs)
+        resp = await self._http_client.post(url, body=body, headers=self._inject(url, headers), **kwargs)
+        self._note_write(url, resp)
+        return resp
 
     async def request(self, method, url, body=None, headers=None, **kwargs):
-        return await self._http_client.request(method, url, body=body, headers=self._inject(url, headers), **kwargs)
+        resp = await self._http_client.request(method, url, body=body, headers=self._inject(url, headers), **kwargs)
+        if str(method).upper() != "GET":
+            self._note_write(url, resp)
+        return resp
+
+    def _note_write(self, url, resp):
+        '''Remember spools Happy Hare writes, so their live-update echoes are ignored'''
+        m = re.search(r'/v1/spool(?:/(\d+))?(?:/|$|\?)', url)
+        if not m:
+            return
+        spool_id = m.group(1)
+        if spool_id is None: # POST /v1/spool: the new id is in the response
+            try:
+                spool_id = (resp.json() or {}).get('id')
+            except Exception:
+                spool_id = None
+        if spool_id is not None:
+            self._owner.own_writes[int(spool_id)] = time.monotonic()
 
     def __getattr__(self, name):
         return getattr(self._http_client, name) # Passthrough for anything else (get_file, etc.)
@@ -169,19 +207,26 @@ class MmuServer:
         # Example: {2: ('BigRed', 0, {"material": "pla", "color": "ff56e0"}), 3: ('BigRed', 3, {"material": "abs"}), ...
         self.spool_location = {}
 
-        # Reverse map of normalised NFC/RFID tag UID -> spool_id, built alongside
+        # Reverse map of normalized NFC/RFID tag UID -> spool_id, built alongside
         # spool_location so a tag scan can be resolved without a per-lookup fetch
         self.uid_to_spool_id = {}
 
-        # Negative cache of normalised UID -> expiry (monotonic) for tags recently
+        # Negative cache of normalized UID -> expiry (monotonic) for tags recently
         # confirmed absent from Spoolman, so frequent scans of an unknown tag
         # don't trigger a full spool fetch every time
         self.uid_miss_cache = {}
 
+        # Spoolman live updates (see SPOOLMAN LIVE UPDATES)
+        self.spool_records = {}  # Last full Spoolman record per cached spool (for filament events)
+        self.own_writes = {}     # spool_id -> monotonic time Happy Hare last wrote it
+        self._live_task = None
+
         # Process-lifetime caches of SpoolmanDB reference data, fetched lazily on
         # the first tag auto-create. None = not yet fetched; {}/[] = fetch failed
-        # (kept so a failed fetch isn't retried on every scan).
+        # (kept so a failed fetch isn't retried on every scan; the filaments list is
+        # the exception, cached only once non-empty).
         self._spoolmandb_materials = None   # {material_lower: density}
+        self._spoolmandb_filaments = None   # Spoolman's copy of SpoolmanDB (/v1/external/filament), once non-empty
         self._spoolmandb_bambu     = None   # [filament dict, ...] from bambulab.json
         self._spoolmandb_bambu_mfr = None   # top-level manufacturer name (e.g. "Bambu Lab")
 
@@ -203,8 +248,10 @@ class MmuServer:
             # NFC/RFID tag support (see mmu_nfc_manager on the Klipper side)
             self.server.register_remote_method("spoolman_get_spool_by_uid", self.get_spool_by_uid)     # tag scan -> pending spool_id
             self.server.register_remote_method("spoolman_set_spool_uid", self.set_spool_uid)           # register a tag UID onto a spool
+            self.server.register_remote_method("spoolman_migrate_tags", self.migrate_tags)             # move UIDs between extra field and native tags
 
-        # Moonraker lane data push for slicer integration
+        # TD-1 bridge and lane data push for slicer integration
+        self.server.register_remote_method("mmu_td1_request", self.td1_request)
         self.server.register_remote_method("moonraker_push_lane_data", self.push_lane_data)
         self.server.register_remote_method("moonraker_cleanup_lane_data", self.cleanup_lane_data)
 
@@ -213,6 +260,218 @@ class MmuServer:
 
         # Options
         self.update_location = self.config.getboolean("update_spoolman_location", True)
+        self.live_updates = self.config.getboolean("spoolman_live_updates", True)
+        self._tigertag_task = None # Runs while nfc_tigertag_registry is on
+        self._tigertag_schema = None
+        self._tigertag_wanted = False
+        self._tigertag_dir = None
+        self.server.register_event_handler("server:klippy_identified", self._update_tigertag_dir)
+        self.server.register_event_handler("server:klippy_ready", self._handle_klippy_ready)
+
+
+    # TigerTag registry ----------------------------------------------------------------------
+
+    async def _handle_klippy_ready(self):
+        '''Klipper owns the switch (nfc_tigertag_registry in [mmu_parameters], one per printer):
+        follow it on every Klipper start. Turned off, the downloaded copies are deleted too'''
+        try:
+            result = await self.klippy_apis.query_objects({"configfile": ["config"]})
+        except Exception as e:
+            logging.debug(f"TigerTag registry: couldn't read Klipper's config: {str(e)}")
+            return
+        config = ((result or {}).get('configfile') or {}).get('config') or {}
+        options = config.get('mmu_parameters')
+        wanted = isinstance(options, dict) and \
+            str(options.get('nfc_tigertag_registry', '0')).strip().lower() in ('1', 'true', 'yes')
+        self._tigertag_wanted = wanted
+        self._set_tigertag_registry(wanted)
+        if not wanted and isinstance(options, dict):
+            # Only on Klipper's word that it is off: an unreadable config, or no Happy Hare
+            # section at all, never deletes anything
+            self._remove_tigertag_cache()
+        try:
+            await self.database.insert_item(TIGERTAG_DB_NAMESPACE, TIGERTAG_DB_KEY, wanted)
+        except Exception as e:
+            logging.debug(f"TigerTag registry: couldn't save the setting: {str(e)}")
+
+
+    async def _update_tigertag_dir(self):
+        '''The cache follows Klipper's active config file, as file_manager._update_fixed_paths does.
+        Nothing is downloaded until Klipper has reported it. On a change, the old copies are
+        deleted and the download restarts'''
+        schema = self._load_tigertag_schema()
+        new_dir = schema.cache_dir((self.server.get_klippy_info() or {}).get('config_file')) if schema else None
+        old_dir = self._tigertag_dir
+        if new_dir is None or new_dir == old_dir:
+            return
+        self._set_tigertag_registry(False) # Stop writing to the old folder
+        if old_dir is not None:
+            self._remove_tigertag_cache(old_dir, why="Klipper's config moved")
+        self._tigertag_dir = new_dir
+        if new_dir is not None:
+            logging.info(f"TigerTag registry: using {new_dir}")
+        self._set_tigertag_registry(self._tigertag_wanted) # A fresh loop downloads straight away
+
+
+    def _set_tigertag_registry(self, wanted):
+        if wanted and self._tigertag_task is None and self._tigertag_dir is not None:
+            self._tigertag_task = asyncio.create_task(self._tigertag_registry_loop())
+        elif not wanted and self._tigertag_task is not None:
+            self._tigertag_task.cancel()
+            self._tigertag_task = None
+
+
+    def _remove_tigertag_cache(self, cache_dir=None, why="turned off"):
+        '''
+        Delete the downloaded copies when the option is turned off, so nothing is left for
+        Klipper to load and the folder doesn't sit there stale. Only the files the download
+        writes are removed (tables, stamps, README and any interrupted .tmp), then the folder
+        if that empties it: anything else someone put there is left alone
+        '''
+        cache_dir = cache_dir or self._tigertag_cache_dir()
+        if not cache_dir or not os.path.isdir(cache_dir):
+            return
+        schema = self._load_tigertag_schema()
+        stamps = schema.STAMPS_FILE if schema is not None else "last_update"
+        ours = {f"{stamps}.json", "README.txt"}
+        removed = 0
+        for name in os.listdir(cache_dir):
+            base = name[:-len(".tmp")] if name.endswith(".tmp") else name
+            if base in ours or (base.startswith("id_") and base.endswith(".json")):
+                try:
+                    os.remove(os.path.join(cache_dir, name))
+                    removed += 1
+                except OSError as e:
+                    logging.warning(f"TigerTag registry: couldn't delete {name}: {str(e)}")
+        try:
+            os.rmdir(cache_dir)
+            logging.info(f"TigerTag registry: {why}, deleted {cache_dir}")
+        except OSError:
+            if removed:
+                logging.info(f"TigerTag registry: {why}, deleted the downloaded files in {cache_dir}"
+                             " (other files there were kept)")
+
+
+    def _tigertag_cache_dir(self) -> str | None:
+        '''The cache folder for Klipper's active config file; None until Klipper has reported it'''
+        return self._tigertag_dir
+
+
+    def _load_tigertag_schema(self):
+        '''
+        The shared registry schema (tigertag_registry.py), loaded once by path. The installer
+        links this component to the Happy Hare checkout, so the module sits beside it there.
+        None if it can't be found: then nothing is downloaded and Klipper keeps its built-in tables
+        '''
+        if self._tigertag_schema is None:
+            repo = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+            path = os.path.join(repo, TIGERTAG_SCHEMA)
+            try:
+                import importlib.util
+                spec = importlib.util.spec_from_file_location("hh_tigertag_registry", path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                self._tigertag_schema = module
+            except Exception as e:
+                logging.warning(f"TigerTag registry: can't load {path} ({str(e)}), not downloading")
+                return None
+        return self._tigertag_schema
+
+
+    async def _tigertag_registry_loop(self):
+        schema = self._load_tigertag_schema()
+        if schema is None:
+            return
+        while True:
+            try:
+                ok = await self._refresh_tigertag_registry(schema)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logging.warning(f"TigerTag registry: refresh failed: {str(e)}")
+                ok = False
+            await asyncio.sleep(TIGERTAG_REFRESH if ok else TIGERTAG_RETRY)
+
+
+    async def _refresh_tigertag_registry(self, schema=None) -> bool:
+        '''
+        Download the schema's tables that changed since the last check into the cache directory,
+        keeping only rows that pass the schema's rules. Returns True when the cache is current,
+        False to retry sooner. Never replaces a good copy with a download that has no valid rows
+        '''
+        schema = schema or self._load_tigertag_schema()
+        if schema is None:
+            return True
+        cache_dir = self._tigertag_cache_dir()
+        if not cache_dir:
+            logging.warning("TigerTag registry: printer config directory unknown, not downloading")
+            return True
+        stamps_file = f"{schema.STAMPS_FILE}.json"
+        remote = await self._fetch_json(f"{schema.REGISTRY_URL}/{stamps_file}")
+        if not isinstance(remote, dict):
+            return False
+        local = self._read_json(os.path.join(cache_dir, stamps_file))
+        local = local if isinstance(local, dict) else {}
+
+        os.makedirs(cache_dir, exist_ok=True)
+        readme = os.path.join(cache_dir, 'README.txt')
+        if not os.path.exists(readme):
+            with open(readme, 'w', encoding='utf-8') as f:
+                f.write("Downloaded by Happy Hare (mmu_server) from TigerTag's registry:\n"
+                        f"  {schema.REGISTRY_URL}\n"
+                        "Refreshed automatically; don't edit. Turned on by nfc_tigertag_registry in\n"
+                        "[mmu_parameters] (mmu/base/mmu.cfg). Safe to delete: it is downloaded again.\n")
+
+        stamps, updated, ok = dict(local), [], True
+        for table in schema.TABLES:
+            key, path = table.stamp_key, os.path.join(cache_dir, f"{table.file}.json")
+            if remote.get(key) is not None and remote.get(key) == local.get(key) and os.path.exists(path):
+                continue
+            good, rejected = schema.clean_rows(table, await self._fetch_json(f"{schema.REGISTRY_URL}/{table.file}.json"))
+            if not good:
+                logging.warning(f"TigerTag registry: {table.file}.json missing or has no valid entries, keeping the previous copy")
+                ok = False
+                continue
+            if rejected:
+                logging.warning(f"TigerTag registry: {table.file}.json: dropped {rejected} entr{'y' if rejected == 1 else 'ies'} that fail the schema rules")
+            self._write_json_atomic(path, good)
+            stamps[key] = remote.get(key)
+            updated.append(table.file)
+        if stamps != local:
+            self._write_json_atomic(os.path.join(cache_dir, stamps_file), stamps)
+        if updated:
+            logging.info(f"TigerTag registry: updated {', '.join(updated)} in {cache_dir}")
+        return ok
+
+
+    async def _fetch_json(self, url):
+        try:
+            resp = await self.http_client.get(url=url)
+            if resp.has_error():
+                logging.info(f"Couldn't fetch {url}: HTTP {resp.status_code}")
+                return None
+            return resp.json()
+        except Exception as e:
+            logging.info(f"Couldn't fetch {url}: {str(e)}")
+            return None
+
+
+    @staticmethod
+    def _read_json(path):
+        try:
+            with open(path, encoding='utf-8') as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+
+    @staticmethod
+    def _write_json_atomic(path, data):
+        '''Write then rename, so the Klipper-side parser never reads a half-written file'''
+        tmp = f"{path}.tmp"
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, path)
 
 
     async def _get_spoolman_version(self) -> tuple[int, int, int] | None:
@@ -230,6 +489,13 @@ class MmuServer:
 
 
     async def component_init(self) -> None:
+        # The switch is Klipper's, but remember the last value seen: the download can then start
+        # when Klipper identifies (its folder known), without waiting for ready. Ready corrects it
+        try:
+            self._tigertag_wanted = bool(await self.database.get_item(TIGERTAG_DB_NAMESPACE, TIGERTAG_DB_KEY, False))
+        except Exception as e:
+            logging.debug(f"TigerTag registry: couldn't read the last setting: {str(e)}")
+
         if self.spoolman is None:
             logging.warning("Spoolman not available. Happy Hare remote methods not available")
             return
@@ -237,7 +503,211 @@ class MmuServer:
         # Get current printer hostname
         self.printer_hostname = self.printer_info["hostname"]
         self.spoolman_has_extras = False
+        self.spoolman_has_tags = False       # Native tag API found by _probe_tag_api (Spoolman 0.27+)
+        self.spoolman_has_rfid_field = False # MMU_RFID_FIELD exists
+        self.legacy_only_uid_count = 0       # UIDs not yet migrated to native tags
+        self.native_uids = set()             # Cached UIDs that are natively linked
         asyncio.create_task(self._init_spoolman(retry=3)) # Spoolman may start up after us so retry a few times
+
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # SPOOLMAN LIVE UPDATES
+    #
+    # Spoolman pushes every change over a websocket. The cache is updated from each
+    # event in every mode; Klipper only hears what it doesn't own: filament details
+    # in any mode, gate assignments only in pull mode. Weight-only changes (Moonraker
+    # reports usage every few seconds while printing) never reach Klipper.
+    # ══════════════════════════════════════════════════════════════════════════
+
+    def _start_live_updates(self):
+        if self.live_updates and self.spoolman and (self._live_task is None or self._live_task.done()):
+            self._live_task = asyncio.create_task(self._live_updates_loop())
+
+
+    async def close(self):
+        '''Moonraker shutdown'''
+        if self._tigertag_task is not None:
+            self._tigertag_task.cancel()
+            self._tigertag_task = None
+        if self._live_task is not None:
+            self._live_task.cancel()
+
+
+    def _live_updates_url(self):
+        return re.sub(r'^http', 'ws', self.spoolman.spoolman_url.rstrip('/')) + '/v1/'
+
+
+    async def _ws_connect(self, url):
+        '''Moonraker ships tornado; imported here so tests can replace this method'''
+        from tornado.websocket import websocket_connect
+        from tornado.httpclient import HTTPRequest
+        # Pings notice a half-open connection (e.g. Spoolman host lost power), which never sends a close
+        return await websocket_connect(HTTPRequest(url, headers={PRINTER_NAME_HEADER: str(self.printer_hostname or "")}),
+                                       ping_interval=LIVE_PING_INTERVAL, ping_timeout=LIVE_PING_INTERVAL)
+
+
+    async def _live_updates_loop(self):
+        delay, connected_before = 2.0, False
+        while True:
+            ws = None
+            try:
+                ws = await self._ws_connect(self._live_updates_url())
+                logging.info("Spoolman live updates connected")
+                delay = 2.0
+                if connected_before: # Events sent while disconnected are lost
+                    async with self.cache_lock:
+                        before = dict(self.spool_location)
+                        await self._build_spool_location_cache(silent=True)
+                        try:
+                            await self._reconcile_klipper(before)
+                        except Exception as e: # Klipper not up: it syncs for itself when it starts
+                            logging.warning(f"Spoolman live updates: couldn't reconcile after reconnect: {str(e)}")
+                connected_before = True
+                while True:
+                    msg = await ws.read_message()
+                    if msg is None:
+                        break
+                    try:
+                        event = json.loads(msg)
+                    except ValueError:
+                        continue
+                    if isinstance(event, dict):
+                        try:
+                            await self._on_spoolman_event(event)
+                        except Exception as e: # One bad event (e.g. Klipper not up yet) mustn't drop the connection
+                            logging.warning(f"Spoolman live update: couldn't apply {event.get('resource')} event: {str(e)}")
+                logging.info("Spoolman live updates disconnected")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logging.info(f"Spoolman live updates unavailable ({str(e)}), retrying in {delay:.0f}s")
+            finally:
+                if ws is not None:
+                    ws.close()
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, LIVE_RETRY_MAX)
+
+
+    async def _on_spoolman_event(self, event):
+        resource, kind, payload = event.get('resource'), event.get('type'), event.get('payload')
+        if not isinstance(payload, dict) or payload.get('id') is None:
+            return
+        async with self.cache_lock:
+            await self._initialize_mmu()
+            if resource == 'spool' and kind in ('added', 'updated', 'deleted'):
+                await self._apply_spool_change(kind, payload)
+            elif resource == 'filament' and kind == 'updated':
+                # Spools embed their filament: re-read each cached spool of it (cached records lag our own writes)
+                for sid in [s for s, r in self.spool_records.items() if (r.get('filament') or {}).get('id') == payload['id']]:
+                    spool_info = await self._fetch_spool_info(sid)
+                    if spool_info is not None:
+                        await self._apply_spool_change('updated', spool_info)
+
+
+    async def _mmu_status(self, *fields) -> dict:
+        try:
+            result = await self.klippy_apis.query_objects({"mmu": list(fields)})
+            return (result or {}).get('mmu', {}) or {}
+        except Exception as e:
+            logging.debug(f"Spoolman live updates: couldn't query mmu status: {str(e)}")
+            return {}
+
+
+    async def _reconcile_klipper(self, before):
+        '''Tell Klipper what changed in the cache while events were being missed (caller holds cache_lock)'''
+        await self._initialize_mmu()
+        if not self._mmu_backend_enabled():
+            return
+        after = self.spool_location
+        ours = lambda loc: loc is not None and loc[0] == self.printer_hostname and loc[1] >= 0
+        moved = any((before.get(sid) or ())[:2] != (after.get(sid) or ())[:2] and (ours(before.get(sid)) or ours(after.get(sid)))
+                    for sid in set(before) | set(after))
+        changed = {sid for sid, new in after.items()
+                   if sid in before and any(before[sid][2].get(k) != new[2].get(k) for k in LIVE_DETAIL_KEYS)}
+        if not moved and not changed:
+            return
+
+        status = await self._mmu_status('spoolman_support', 'gate_spool_id')
+        mode = status.get('spoolman_support')
+        if mode in (None, 'off'):
+            return
+        if moved and mode == 'pull':
+            gate_ids = [(gate, self._find_first_spool_id(self.printer_hostname, gate)) for gate in range(self.nb_gates)]
+            logging.info("Spoolman live update: assignments changed while disconnected, updating gate map")
+            await self._send_gate_map_update(gate_ids, replace=True, silent=True)
+        else:
+            gate_ids = [(gate, sid) for gate, sid in enumerate(status.get('gate_spool_id') or []) if sid in changed]
+            if gate_ids:
+                logging.info(f"Spoolman live update: spool details changed while disconnected, updating gate(s) {[g for g, _ in gate_ids]}")
+                await self._send_gate_map_update(gate_ids, silent=True)
+
+
+    async def _apply_spool_change(self, kind, spool_info):
+        '''Update the cache from one changed spool, then tell Klipper only what it doesn't own'''
+        spool_id = int(spool_info['id'])
+        written = self.own_writes.get(spool_id)
+        if kind != 'deleted' and written is not None and time.monotonic() - written < LIVE_OWN_WRITE_WINDOW:
+            # Possibly our own echo, possibly stale: apply Spoolman's current state, which is a no-op for a pure echo
+            spool_info = await self._fetch_spool_info(spool_id)
+            if spool_info is None:
+                return
+
+        old = self.spool_location.get(spool_id)
+        if old:
+            for u in self._parse_uid_list(old[2].get('rfids')):
+                if self.uid_to_spool_id.get(u) == spool_id:
+                    self.uid_to_spool_id.pop(u, None)
+        if kind == 'deleted':
+            self.spool_location.pop(spool_id, None)
+            self.spool_records.pop(spool_id, None)
+            new = None
+        else:
+            self._cache_insert_spool(spool_info)
+            native = self._get_native_uid_list(spool_info)
+            for u in self._parse_uid_list(old[2].get('rfids')) if old else []:
+                if u in self.native_uids and u not in native and self.uid_to_spool_id.get(u) == spool_id:
+                    await self._forget_unlinked_tag(u) # Unlinked in Spoolman, extra-field mirror left behind
+            new = self.spool_location[spool_id]
+            for u in self._parse_uid_list(new[2].get('rfids')):
+                self.uid_miss_cache.pop(u, None)
+
+        if not self._mmu_backend_enabled():
+            return
+        ours = lambda loc: loc is not None and loc[0] == self.printer_hostname and loc[1] >= 0
+        moved = (old[:2] if old else None) != (new[:2] if new else None) and (ours(old) or ours(new))
+        details = old is not None and new is not None and any(old[2].get(k) != new[2].get(k) for k in LIVE_DETAIL_KEYS)
+        if not moved and not details:
+            return
+
+        status = await self._mmu_status('spoolman_support', 'gate_spool_id')
+        mode = status.get('spoolman_support')
+        if mode in (None, 'off'):
+            return
+        if moved and mode == 'pull':
+            gate_ids = [(gate, self._find_first_spool_id(self.printer_hostname, gate)) for gate in range(self.nb_gates)]
+            logging.info(f"Spoolman live update: spool {spool_id} reassigned in Spoolman, updating gate map")
+            await self._send_gate_map_update(gate_ids, replace=True, silent=True)
+        elif details:
+            gates = [gate for gate, sid in enumerate(status.get('gate_spool_id') or []) if sid == spool_id]
+            if gates:
+                logging.info(f"Spoolman live update: spool {spool_id} details changed, updating gate(s) {gates}")
+                await self._send_gate_map_update([(gate, spool_id) for gate in gates], silent=True)
+
+
+    async def _probe_tag_api(self) -> bool | None:
+        '''
+        Native tag API present? Probed rather than version-checked so dev builds and
+        forks are detected. None if it couldn't be determined: _init_spoolman retries it
+        with the version check, then falls back to legacy until Spoolman is re-initialised
+        (Moonraker restart, or MMU_SPOOLMAN REFRESH after a failed init)
+        '''
+        resp = await self.http_client.get(url=f"{self.spoolman.spoolman_url}/v1/tag/reader")
+        if resp.status_code in (404, 405):
+            return False
+        if resp.has_error():
+            logging.warning(f"Spoolman tag API probe failed, using extra-field tags for now: {self.spoolman._get_response_error(resp)}")
+            return None
+        return True
 
 
     async def _init_spoolman(self, retry=1) -> bool:
@@ -245,15 +715,23 @@ class MmuServer:
         Return True if connected, False if not. Set's self.spoolman_has_extras is
         '''
         async with self.cache_lock:
+            # The capability probe is part of contacting Spoolman: an error from it mid-startup is
+            # the same "not ready yet" as a failed version check, so it shares the retries
+            tag_api = None
             for _ in range(retry):
                 self.spoolman_version = await self._get_spoolman_version()
                 if self.spoolman_version:
-                    logging.info("Contacted Spoolman")
-                    break
-                logging.warning(f"Spoolman not available. {'Retrying in 2 seconds...' if retry > 1 else ''}")
+                    tag_api = await self._probe_tag_api() if self.spoolman_version >= MIN_SM_VER else False
+                    if tag_api is not None:
+                        logging.info("Contacted Spoolman")
+                        break
+                    logging.warning(f"Spoolman tag API not determined. {'Retrying in 2 seconds...' if retry > 1 else ''}")
+                else:
+                    logging.warning(f"Spoolman not available. {'Retrying in 2 seconds...' if retry > 1 else ''}")
                 await asyncio.sleep(2)
 
             extras = False
+            self.spoolman_has_tags = False
             if self.spoolman_version and self.spoolman_version >= MIN_SM_VER:
                 # Make sure db has required extra fields
                 extras = True
@@ -262,13 +740,29 @@ class MmuServer:
                     extras = extras and await self._add_extra_field("spool", field_name="Printer Name", field_key=MMU_NAME_FIELD, field_type="text", default_value="")
                 if MMU_GATE_FIELD not in fields:
                     extras = extras and await self._add_extra_field("spool", field_name="MMU Gate", field_key=MMU_GATE_FIELD, field_type="integer", default_value=-1)
-                if MMU_RFID_FIELD not in fields:
+                native_tags = tag_api is True # Still None after the retries: legacy for this session
+
+                # RFID field is required before native tags; afterwards only kept if it already exists
+                self.spoolman_has_rfid_field = MMU_RFID_FIELD in fields
+                if not self.spoolman_has_rfid_field and not native_tags:
                     extras = extras and await self._add_extra_field("spool", field_name="RFID", field_key=MMU_RFID_FIELD, field_type="text", default_value="")
+                    self.spoolman_has_rfid_field = extras
+
+                self.spoolman_has_tags = extras and native_tags
+                logging.info(
+                    f"Spoolman {'.'.join(map(str, self.spoolman_version))}: "
+                    f"{'native tag API' if self.spoolman_has_tags else 'legacy extra-field'} NFC/RFID tag storage")
 
                 # Create cache of spool location from Spoolman db for efficiency
                 if extras:
                     await self._build_spool_location_cache(silent=True)
+                    self._start_live_updates()
                 self.spoolman_has_extras = extras
+
+                # Legacy extra-field UIDs are migrated in the background once Klipper is up
+                if self.spoolman_has_tags and self.legacy_only_uid_count:
+                    logging.info(f"NFC: {self.legacy_only_uid_count} tag UID(s) are only in the legacy '{MMU_RFID_FIELD}' extra field - migrating")
+                    asyncio.create_task(self._auto_migrate_tags())
 
             elif self.spoolman_version:
                 logging.error(f"Could not initialize Spoolman db for Happy Hare. Spoolman db version too old (found {self.spoolman_version} < {MIN_SM_VER})")
@@ -424,7 +918,7 @@ class MmuServer:
     @staticmethod
     def _parse_uid_list(raw) -> list[str]:
         '''
-        Split a (possibly comma-separated) UID value into normalised UIDs.
+        Split a (possibly comma-separated) UID value into normalized UIDs.
         Blank entries are dropped and duplicates removed, order preserved.
         None/'' -> [].
         '''
@@ -461,19 +955,318 @@ class MmuServer:
         return self._parse_uid_list(raw)
 
 
+    @property
+    def _use_extra_uids(self) -> bool:
+        '''Write UIDs to the extra field too?'''
+        return not self.spoolman_has_tags or self.spoolman_has_rfid_field
+
+
+    def _get_native_uid_list(self, spool_info) -> list[str]:
+        '''UIDs in spool 'tags' ([] without the native tag API)'''
+        uids = []
+        for tag in (spool_info or {}).get('tags') or []:
+            uid = self._normalise_uid((tag or {}).get('uid', ''))
+            if uid and uid not in uids:
+                uids.append(uid)
+        return uids
+
+
+    def _get_spool_uid_list(self, spool_info) -> list[str]:
+        '''Native tags plus any extra-field-only UIDs'''
+        uids = self._get_native_uid_list(spool_info)
+        uids += [u for u in self._get_uid_list_from_extra((spool_info or {}).get('extra')) if u not in uids]
+        return uids
+
+
+    async def _link_native_tag(self, spool_id, uid, tag_format=None, kind='spool'):
+        '''Returns (ok, conflict); conflict is the 409 body naming the current holder'''
+        body = {'uid': uid}
+        if tag_format:
+            body['format'] = str(tag_format)[:32]
+        resp = await self.http_client.post(url=f"{self.spoolman.spoolman_url}/v1/{kind}/{spool_id}/tag", body=body)
+        if resp.status_code == 409:
+            try:
+                conflict = resp.json() or {}
+            except Exception:
+                conflict = {}
+            # Only a 409 naming the current holder is "already linked"; anything else is a plain failure
+            if isinstance(conflict, dict) and (conflict.get('spool_id') is not None or conflict.get('filament_id') is not None):
+                return False, conflict
+            logging.error(f"NFC: unexpected conflict linking tag {uid} to {kind} {spool_id}: {conflict or 'no details'}")
+            return False, None
+        if resp.has_error():
+            logging.error(f"NFC: failed to link tag {uid} to {kind} {spool_id}: {self.spoolman._get_response_error(resp)}")
+            return False, None
+        return True, None
+
+
+    async def _unlink_native_tag(self, spool_id, uid, kind='spool') -> bool:
+        '''Already unlinked (404) counts as success'''
+        resp = await self.http_client.request(
+            method="DELETE",
+            url=f"{self.spoolman.spoolman_url}/v1/{kind}/{spool_id}/tag/{uid}",
+            body=None)
+        if resp.status_code == 404 or not resp.has_error():
+            return True
+        logging.error(f"NFC: failed to unlink tag {uid} from {kind} {spool_id}: {self.spoolman._get_response_error(resp)}")
+        return False
+
+
+    async def _write_extra_uids(self, spool_id, uids) -> bool:
+        '''Replace the spool's extra-field UID list'''
+        resp = await self.http_client.request(
+            method="PATCH",
+            url=f"{self.spoolman.spoolman_url}/v1/spool/{spool_id}",
+            body={'extra': {MMU_RFID_FIELD: json.dumps(','.join(uids))}})
+        if resp.has_error():
+            logging.error(f"NFC: failed to write tag field on spool {spool_id}: {self.spoolman._get_response_error(resp)}")
+            return False
+        return True
+
+
+    async def _migrate_tags(self, to_native=True, dry_run=False, silent=False) -> dict | None:
+        '''
+        to_native: link extra-field UIDs natively (extra field kept)
+        else (testing): move native UIDs back to the extra field
+        Caller holds cache_lock. Returns a summary, or None if spools can't be fetched
+        '''
+        resp = await self.http_client.get(url=f'{self.spoolman.spoolman_url}/v1/spool')
+        if resp.has_error():
+            await self._log_n_send(f"NFC: tag migration couldn't fetch spools: {self.spoolman._get_response_error(resp)}", error=True, silent=silent)
+            return None
+
+        if not to_native and not dry_run and not self.spoolman_has_rfid_field:
+            # Field may never have existed on a native-only install
+            if not await self._add_extra_field("spool", field_name="RFID", field_key=MMU_RFID_FIELD, field_type="text", default_value=""):
+                await self._log_n_send("NFC: couldn't create the RFID extra field in Spoolman - see moonraker.log", error=True, silent=silent)
+                return None
+            self.spoolman_has_rfid_field = True
+
+        # Plan first, so progress can be reported against a known total
+        spools = resp.json()
+        native_holder, extra_holders = self._uid_holders(spools)
+        plan = []    # (spool_id, native, extra, uids to move)
+        skipped = [] # Legacy duplicates: which spool should win is the user's call
+        for spool_info in spools:
+            spool_id = spool_info['id']
+            native = self._get_native_uid_list(spool_info)
+            extra = self._get_uid_list_from_extra(spool_info.get('extra'))
+            if to_native:
+                moving = []
+                for u in extra:
+                    if u in native:
+                        continue
+                    if u not in native_holder and len(extra_holders[u]) > 1:
+                        skipped.append(f"tag {u} is in the extra field of spools {', '.join(map(str, extra_holders[u]))} - "
+                                       "remove it from all but one in Spoolman")
+                    else:
+                        moving.append(u)
+            else:
+                moving = native
+            if moving:
+                plan.append((spool_id, native, extra, moving))
+        total = sum(len(m) for *_, m in plan)
+        summary = {'moved': 0, 'moved_spools': set(), 'migrated': [], 'removed': [], 'skipped': skipped, 'errors': 0}
+        if total:
+            logging.info(f"NFC: {'checking' if dry_run else 'migrating'} {total} tag(s) on {len(plan)} spool(s) to "
+                         f"{'native Spoolman tags' if to_native else 'the extra field'}")
+
+        def holder_name(conflict):
+            return (f"spool {conflict['spool_id']}" if conflict.get('spool_id') is not None else
+                    f"filament {conflict['filament_id']}" if conflict.get('filament_id') is not None else
+                    conflict.get('message', 'another record'))
+
+        def moved(spool_id, uid):
+            summary['moved'] += 1
+            summary['moved_spools'].add(spool_id)
+            summary['migrated'].append(f"tag {uid} on spool {spool_id}")
+
+        # Per-tag progress goes to moonraker.log; the console gets one summary at the end
+        # The spool listing only shows spool tags. The real run learns about filament holders from
+        # the 409; the dry run sends no links, so it reads them from the filament listing instead
+        filament_holder = {}
+        if dry_run and to_native and plan:
+            resp_f = await self.http_client.get(url=f'{self.spoolman.spoolman_url}/v1/filament')
+            if not resp_f.has_error() and isinstance(resp_f.json(), list):
+                for filament_info in resp_f.json():
+                    for u in self._get_native_uid_list(filament_info):
+                        filament_holder[u] = filament_info['id']
+
+        done = 0
+        for spool_id, native, extra, moving in plan:
+            if dry_run:
+                for uid in moving:
+                    done += 1
+                    if uid in native_holder:
+                        summary['removed'].append(f"tag {uid} on spool {spool_id} (linked to spool {native_holder[uid]})")
+                    elif uid in filament_holder:
+                        summary['removed'].append(f"tag {uid} on spool {spool_id} (linked to filament {filament_holder[uid]})")
+                    else:
+                        moved(spool_id, uid)
+                continue
+
+            if not to_native: # Extra field first, so the UID is never in neither store
+                if not await self._write_extra_uids(spool_id, extra + [u for u in native if u not in extra]):
+                    done += len(moving)
+                    summary['errors'] += len(moving)
+                    logging.error(f"NFC: couldn't write the extra field on spool {spool_id} - its {len(moving)} tag(s) were not moved")
+                    continue
+
+            stale = [] # (uid, holder): natively linked elsewhere, so this extra-field copy is a leftover
+            for uid in moving:
+                done += 1
+                if to_native and uid in native_holder:
+                    ok, conflict = False, {'spool_id': native_holder[uid]}
+                elif to_native:
+                    ok, conflict = await self._link_native_tag(spool_id, uid)
+                else:
+                    ok, conflict = await self._unlink_native_tag(spool_id, uid), None
+                if ok:
+                    moved(spool_id, uid)
+                    if not to_native:
+                        self.native_uids.discard(uid)
+                    logging.info(f"NFC: [{done}/{total}] tag {uid} on spool {spool_id} migrated to {'a native Spoolman tag' if to_native else 'the extra field'}")
+                elif conflict is not None:
+                    stale.append((uid, holder_name(conflict)))
+                else:
+                    summary['errors'] += 1
+                    logging.error(f"NFC: [{done}/{total}] tag {uid} on spool {spool_id} failed")
+
+            # Native links win: drop the leftovers in one write so the next startup has nothing to do
+            if stale:
+                stale_uids = [u for u, _ in stale]
+                removed = await self._write_extra_uids(spool_id, [u for u in extra if u not in stale_uids])
+                for uid, holder in stale:
+                    if removed:
+                        summary['removed'].append(f"tag {uid} on spool {spool_id} (linked to {holder})")
+                    else:
+                        summary['errors'] += 1
+                        logging.error(f"NFC: tag {uid} on spool {spool_id} is linked to {holder} - couldn't remove its old copy from the extra field")
+
+        direction = "extra field -> native tags" if to_native else "native tags -> extra field"
+        would = 'would be ' if dry_run else ''
+        n_removed = len(summary['removed'])
+        parts = []
+        if summary['moved'] or not n_removed:
+            parts.append(f"{summary['moved']} tag(s) {would}moved on {len(summary['moved_spools'])} spool(s)")
+        if n_removed:
+            parts.append(f"{n_removed} old extra-field {'copy' if n_removed == 1 else 'copies'} {would}removed")
+        msg = f"NFC: tag migration ({direction}){' [dry run]' if dry_run else ''}: {', '.join(parts)}"
+        if summary['errors']:
+            msg += f", {summary['errors']} error(s) - see moonraker.log"
+        for m in summary['migrated']: # Each spool's tags, in the one console message
+            msg += f"\n  - {'Would migrate' if dry_run else 'Migrated'}: {m}"
+        for r in summary['removed']:
+            msg += f"\n  - {'Would remove' if dry_run else 'Removed'} old copy: {r}"
+        for sk in summary['skipped']:
+            msg += f"\n  - Skipped: {sk}"
+        if not silent or summary['removed'] or summary['errors']:
+            await self._log_n_send(msg, error=bool(summary['errors']), silent=silent)
+        else:
+            logging.info(msg)
+        return summary
+
+
+    def _uid_holders(self, spools):
+        '''
+        From one /spool listing: native UID -> spool id, and extra-field UID -> spool ids
+        holding it there (for UIDs not natively linked on that same spool)
+        '''
+        native_holder, extra_holders = {}, {}
+        for spool_info in spools:
+            native = self._get_native_uid_list(spool_info)
+            for u in native:
+                native_holder[u] = spool_info['id']
+            for u in self._get_uid_list_from_extra(spool_info.get('extra')):
+                if u not in native:
+                    extra_holders.setdefault(u, []).append(spool_info['id'])
+        return native_holder, extra_holders
+
+
+    async def _klippy_ready(self) -> bool:
+        '''Klipper accepts gcode only once ready, not merely connected'''
+        try:
+            result = await self.klippy_apis.query_objects({"webhooks": ["state"]})
+            return (result or {}).get('webhooks', {}).get('state') == 'ready'
+        except Exception:
+            return False
+
+
+    async def _auto_migrate_tags(self, wait=5.0, attempts=24):
+        '''
+        Startup migration of legacy extra-field UIDs to native tags. Waits for Klipper
+        to be ready (up to ~2 min) so the summary reaches the console; otherwise logs only -
+        never through the M118 fallback, which pauses the print on an error
+        '''
+        ready = False
+        for _ in range(attempts):
+            if await self._klippy_ready():
+                try:
+                    await self._initialize_mmu()
+                    ready = True
+                    break
+                except Exception:
+                    pass
+            await asyncio.sleep(wait)
+        async with self.cache_lock:
+            if not self.spoolman_has_tags or not self.legacy_only_uid_count:
+                return
+            quiet = not (ready and self._mmu_backend_enabled())
+            failed = False
+            try:
+                summary = await self._migrate_tags(to_native=True, silent=quiet)
+            except Exception as e:
+                # Usually a console message failing (Klipper restarting); migrating again is safe
+                logging.warning(f"NFC: startup tag migration couldn't report to the console ({str(e)}), continuing in moonraker.log only")
+                failed = True
+                summary = await self._migrate_tags(to_native=True, silent=True)
+            # After a failure the first attempt may already have changed Spoolman, so the re-run can find nothing to do
+            if failed or (summary and (summary['moved'] or summary['removed'])):
+                await self._build_spool_location_cache(silent=True)
+
+
+    async def migrate_tags(self, direction='native', dry_run=False, silent=False) -> bool:
+        '''MMU_SPOOLMAN_TAG MIGRATE=native|extra (extra is for testing and isn't in the command help)'''
+        if not await self._check_init_spoolman(): return False
+        if not self.spoolman_has_tags:
+            ver = '.'.join(map(str, self.spoolman_version or ()))
+            await self._log_n_send(f"NFC: tag migration needs a Spoolman with native tag support, 0.27 or later (found {ver or 'unknown'})", error=True, silent=silent)
+            return False
+        direction = str(direction).strip().lower()
+        if direction not in ('native', 'extra'):
+            await self._log_n_send(f"NFC: unknown tag migration direction '{direction}' (use native or extra)", error=True, silent=silent)
+            return False
+        async with self.cache_lock:
+            await self._initialize_mmu() # Console messages go via MMU_LOG, which needs the backend known
+            summary = await self._migrate_tags(to_native=(direction == 'native'), dry_run=dry_run, silent=silent)
+            if summary is None:
+                return False
+            if not dry_run:
+                await self._build_spool_location_cache(silent=True)
+                self.uid_miss_cache = {}
+            return not summary['errors']
+
+
     def _get_filament_attr(self, spool_info) -> dict:
         spool_id = spool_info["id"]
         filament = spool_info["filament"]
         name = filament.get('name', '')
         material = filament.get('material', '')
-        color_hex = filament.get('color_hex', '').strip('#')[:8].lower() # Remove problematic First # character if present
+        # A multi-colour filament has no color_hex of its own: it is shown in its first colour
+        color_hex = filament.get('color_hex') or (filament.get('multi_color_hexes') or '').split(',')[0]
+        color_hex = color_hex.strip('#')[:8].lower() # Remove problematic First # character if present
         temp = filament.get('settings_extruder_temp', '')
         bed_temp = filament.get('settings_bed_temp', '')
         vendor = filament.get('vendor', {}).get('name', '')
         filament_id = filament.get('id', '')
-        rfid_uids = self._get_uid_list_from_extra(spool_info.get('extra'))
+        rfid_uids = self._get_spool_uid_list(spool_info)
         rfids = ','.join(rfid_uids)
-        return {'spool_id': spool_id, 'material': material, 'color': color_hex, 'name': name, 'temp': temp, 'bed_temp': bed_temp, 'vendor': vendor, 'filament_id': filament_id, 'rfids': rfids}
+        # Net filament weights in grams (-1 if unknown). A spool without its own initial weight is
+        # assumed to have started with the filament's nominal net weight
+        remaining_weight = round(self._to_float(spool_info.get('remaining_weight'), -1))
+        initial_weight = round(self._to_float(spool_info.get('initial_weight'), self._to_float(filament.get('weight'), -1)))
+        return {'spool_id': spool_id, 'material': material, 'color': color_hex, 'name': name, 'temp': temp, 'bed_temp': bed_temp, 'vendor': vendor, 'filament_id': filament_id, 'rfids': rfids,
+                'remaining_weight': remaining_weight, 'initial_weight': initial_weight}
 
 
     async def _build_spool_location_cache(self, fix=False, silent=False) -> bool:
@@ -486,6 +1279,9 @@ class MmuServer:
             # timed-out fetch leaves the existing cache intact
             new_spool_location = {}
             new_uid_to_spool_id = {}
+            new_native_uids = set()
+            new_spool_records = {}
+            legacy_only = 0
             # Fetch all spools
             errors = ""
             assignments = {}
@@ -499,6 +1295,7 @@ class MmuServer:
                 mmu_gate = int(spool_info['extra'].get(MMU_GATE_FIELD, -1))
                 filament_attr = self._get_filament_attr(spool_info)
                 new_spool_location[spool_id] = (printer_name, mmu_gate, filament_attr)
+                new_spool_records[spool_id] = spool_info
 
                 # Maintain reverse UID -> spool_id map for fast tag resolution. A spool
                 # may register more than one UID (e.g. a tag on each side). There's no
@@ -509,6 +1306,9 @@ class MmuServer:
                     if other_spool_id is not None and other_spool_id != spool_id:
                         errors += f"\n  - Tag {uid} is registered against both spool {other_spool_id} and spool {spool_id}"
                     new_uid_to_spool_id[uid] = spool_id
+
+                if self.spoolman_has_tags:
+                    new_native_uids.update(self._get_native_uid_list(spool_info))
 
                 if printer_name and mmu_gate >= 0:
                     if printer_name not in assignments:
@@ -525,6 +1325,11 @@ class MmuServer:
                     errors += f"\n  - Spool {spool_id} has mmu_gate {mmu_gate} but no printer assigned"
                     sids_to_fix.append(spool_id)
 
+            if self.spoolman_has_tags:
+                # Pending for the startup migration; a UID in several extra fields waits for the user
+                native_holder, extra_holders = self._uid_holders(new_spool_records.values())
+                legacy_only = sum(len(sids) for u, sids in extra_holders.items() if u in native_holder or len(sids) == 1)
+
             for p, gates in assignments.items():
                 for g, spool_list in gates.items():
                     if len(spool_list) > 1:
@@ -534,9 +1339,17 @@ class MmuServer:
             await self._log_n_send(f"Failed to retrieve spools from spoolman: {str(e)}", error=True, silent=silent)
             return False
 
+        # Native tags unlinked in Spoolman since the last build; only their extra-field mirror remains
+        unlinked = [u for u in self.native_uids if u not in new_native_uids and u in new_uid_to_spool_id] if self.spoolman_has_tags else []
+
         # Fetch and parse succeeded - commit the freshly built cache atomically
         self.spool_location = new_spool_location
         self.uid_to_spool_id = new_uid_to_spool_id
+        self.native_uids = new_native_uids
+        self.spool_records = new_spool_records
+        self.legacy_only_uid_count = max(0, legacy_only - len(unlinked))
+        for uid in unlinked:
+            await self._forget_unlinked_tag(uid)
 
         if errors:
             if fix:
@@ -599,6 +1412,16 @@ class MmuServer:
         return True
 
 
+    async def _cache_missing_spools(self, spool_ids):
+        '''
+        Fetch and cache spools created in Spoolman since the cache was built
+        '''
+        missing = [sid for sid in spool_ids if not self.spool_location.get(sid, (None, None, None))[2]]
+        for spool_info in await asyncio.gather(*[self._fetch_spool_info(sid) for sid in missing]):
+            if spool_info:
+                self._cache_insert_spool(spool_info)
+
+
     async def _unset_spool_gate(self, spool_id, silent=False) -> bool:
         if not await self._check_init_spoolman(): return False
 
@@ -647,7 +1470,7 @@ class MmuServer:
                             self._cache_insert_spool(spool_info) # A failed/404 fetch keeps the existing cached value
 
             # A negative gate addresses the bypass: it has no gate-map row on the Klipper side
-            # so its attributes are delivered via the singular 'BYPASS=1' form (-> active_filament)
+            # so its attributes are delivered via the singular 'BYPASS=1' form (-> bypass_filament)
             bypass_ids = [(g, sid) for g, sid in gate_ids if g is not None and g < 0]
             gate_ids = [(g, sid) for g, sid in gate_ids if g is None or g >= 0]
             for _g, spool_id in bypass_ids:
@@ -670,15 +1493,16 @@ class MmuServer:
             if not gate_ids:
                 return True
 
-            gate_dict = {
-                gate: (
-                    {'spool_id': -1} if spool_id < 0 else
-                    self.spool_location.get(spool_id)[2].copy()
-                    if self.spool_location.get(spool_id)
-                    else logging.error(f"Spool id {spool_id} requested but not found in spoolman")
-                )
-                for gate, spool_id in gate_ids
-            }
+            gate_dict = {}
+            for gate, spool_id in gate_ids:
+                if spool_id < 0:
+                    gate_dict[gate] = {'spool_id': -1}
+                elif self.spool_location.get(spool_id):
+                    gate_dict[gate] = self.spool_location.get(spool_id)[2].copy()
+                else:
+                    await self._log_n_send(f"SpoolId {spool_id} not found in Spoolman", error=True, silent=False)
+            if not gate_dict:
+                return True
             try:
                 await self.klippy_apis.run_gcode(f"MMU_GATE_MAP MAP=\"{gate_dict}\" {'REPLACE=1' if replace else ''} FROM_SPOOLMAN=1 QUIET=1")
             except Exception as e:
@@ -706,6 +1530,7 @@ class MmuServer:
         Spoolman edits are reflected; the full readonly sync leaves it False (cache).
         '''
         async with self.cache_lock:
+            await self._initialize_mmu()
             return await self._send_gate_map_update(gate_ids, silent=silent, refresh=refresh)
 
 
@@ -754,6 +1579,7 @@ class MmuServer:
                 for sid in updates.keys()
             }
             results = await asyncio.gather(*[task for task,_ in tasks.values()])
+            await self._cache_missing_spools([sid for sid, result in zip(tasks.keys(), results) if result and updates[sid] >= 0])
 
             # Log results and update cache
             for sid, result in zip(tasks.keys(), results):
@@ -860,6 +1686,8 @@ class MmuServer:
             }
             tasks[spool_id] = (self._set_spool_gate(spool_id, self.printer_hostname, gate, silent=silent), gate)
             results = await asyncio.gather(*[task for task,_ in tasks.values()])
+            if dict(zip(tasks.keys(), results)).get(spool_id):
+                await self._cache_missing_spools([spool_id])
 
             # Log results and update cache
             updated_gate_ids = {}
@@ -990,7 +1818,79 @@ class MmuServer:
             logging.error(f"NFC: failed to send GATE={gate} SPOOLID={spool_id}: {str(e)}")
 
 
-    async def get_spool_by_uid(self, uid=None, gate=None, metadata=None, save=False, silent=False, report_only=False) -> bool:
+    def _reader_id(self, gate):
+        '''Spoolman reader id: <host>-gate<N>, or <host>-mmu for a shared reader'''
+        suffix = f"-gate{gate}" if gate is not None else "-mmu"
+        host = re.sub(r'[^A-Za-z0-9._:-]', '-', str(self.printer_hostname or 'printer'))
+        return host[:64 - len(suffix)] + suffix
+
+
+    def _reader_name(self, gate):
+        where = f"gate {gate}" if gate is not None else "MMU"
+        return f"Happy Hare {self.printer_hostname} {where}"[:64]
+
+
+    async def _scan_tag(self, uid_norm, gate, tag_format=None) -> dict | None:
+        '''
+        POST /v1/tag/scan (also shows the scan live in Spoolman). None on any error.
+        Doesn't read a tag (Klipper does that); it asks Spoolman which spool or
+        filament an already-read UID belongs to
+        '''
+        body = {'uid': uid_norm, 'reader_id': self._reader_id(gate), 'name': self._reader_name(gate)}
+        if tag_format:
+            body['format'] = str(tag_format)[:32]
+        try:
+            resp = await self.http_client.post(url=f"{self.spoolman.spoolman_url}/v1/tag/scan", body=body)
+            if resp.has_error():
+                logging.warning(f"NFC: tag scan failed, using cached lookup: {self.spoolman._get_response_error(resp)}")
+                return None
+            result = resp.json()
+            return result if isinstance(result, dict) else None
+        except Exception as e:
+            logging.warning(f"NFC: tag scan failed, using cached lookup: {str(e)}")
+            return None
+
+
+    async def _forget_unlinked_tag(self, uid_norm):
+        '''
+        A cached native tag that Spoolman no longer links was unlinked by the user.
+        Drop it, including its extra-field mirror, so it isn't linked straight back
+        '''
+        spool_id = self.uid_to_spool_id.pop(uid_norm, None)
+        self.native_uids.discard(uid_norm)
+        if spool_id is None:
+            return
+        logging.info(f"NFC: tag {uid_norm} was unlinked from spool {spool_id} in Spoolman")
+        if not self._use_extra_uids:
+            return
+        spool_info = await self._fetch_spool_info(spool_id)
+        if spool_info is None:
+            return
+        extra = self._get_uid_list_from_extra(spool_info.get('extra'))
+        if uid_norm in extra:
+            await self._write_extra_uids(spool_id, [u for u in extra if u != uid_norm])
+        spool_info = await self._fetch_spool_info(spool_id)
+        if spool_info:
+            self._cache_insert_spool(spool_info)
+
+
+    async def _link_resolved_tag(self, spool_id, uid_norm, tag_format=None):
+        '''Resolved from the extra field with native tags: link natively. Failure is not fatal'''
+        if any(sid != spool_id and uid_norm in self._parse_uid_list(loc[2].get('rfids'))
+               for sid, loc in self.spool_location.items()):
+            return # On several spools: which one keeps it is the user's call, as in the startup migration
+        ok, conflict = await self._link_native_tag(spool_id, uid_norm, tag_format)
+        if ok:
+            self.native_uids.add(uid_norm)
+            self.legacy_only_uid_count = max(0, self.legacy_only_uid_count - 1)
+            # Always shown (lookups are usually quiet): a one-off change to the user's Spoolman data
+            await self._log_n_send(f"NFC: tag {uid_norm} migrated to a native Spoolman tag on spool {spool_id}")
+        else:
+            logging.warning(f"NFC: couldn't link tag {uid_norm} natively to spool {spool_id}: {conflict}")
+
+
+    async def get_spool_by_uid(self, uid=None, gate=None, metadata=None, save=False, silent=False, report_only=False,
+                                prefer_db_temps=False) -> bool:
         '''
         Resolve a scanned NFC/RFID tag UID to a spool_id and hand it back to
         Happy Hare.
@@ -1032,7 +1932,33 @@ class MmuServer:
             if not uid_norm:
                 await self._log_n_send(f"NFC: invalid tag UID {uid}", error=True, silent=silent)
                 return False
-            spool_id = self.uid_to_spool_id.get(uid_norm)
+            tag_format = metadata.get("tag_format") if isinstance(metadata, dict) else None
+
+            # Native tag API: ask Spoolman first. Anything but a match falls through
+            # to the cached lookup below
+            spool_id = None
+            native_hit = False
+            scan_ok = False # Spoolman answered, so a non-match proves the tag isn't native
+            filament = None # Tag linked to a filament: only auto-create can resolve it
+            if self.spoolman_has_tags:
+                scan = await self._scan_tag(uid_norm, gate, tag_format)
+                scan_ok = scan is not None
+                if scan is not None:
+                    if scan.get('matched_spool_id') is not None:
+                        spool_id = int(scan['matched_spool_id'])
+                        native_hit = True
+                        if isinstance(scan.get('spool'), dict):
+                            self._cache_insert_spool(scan['spool'])
+                        self.uid_to_spool_id[uid_norm] = spool_id
+                        self.native_uids.add(uid_norm)
+                    elif scan.get('matched_filament_id') is not None:
+                        filament = scan.get('filament') if isinstance(scan.get('filament'), dict) else {}
+                        filament['id'] = int(scan['matched_filament_id'])
+                    elif uid_norm in self.native_uids:
+                        await self._forget_unlinked_tag(uid_norm)
+
+            if not native_hit and filament is None:
+                spool_id = self.uid_to_spool_id.get(uid_norm)
             logging.debug(
                 "NFC lookup: received uid_raw=%r uid=%s gate=%s save=%s report_only=%s "
                 "cache=%s metadata_keys=%s" % (
@@ -1040,7 +1966,7 @@ class MmuServer:
                     "hit" if spool_id is not None else "miss",
                     sorted(metadata.keys()) if isinstance(metadata, dict) else []))
 
-            if spool_id is None:
+            if spool_id is None and filament is None:
                 # Skip the fetch if we recently confirmed this tag is unknown, so
                 # rapid re-scans of an unregistered tag don't hammer Spoolman
                 now = time.monotonic()
@@ -1075,12 +2001,17 @@ class MmuServer:
                     "NFC lookup: uid=%s cache refresh result=%s" %
                     (uid_norm, spool_id if spool_id is not None else "not found"))
 
+            # Resolved from the extra field with native tags: migrate this UID. Only once Spoolman
+            # confirmed it isn't native - after a failed scan the cache may hold an already-native tag
+            if spool_id is not None and not native_hit and scan_ok and uid_norm not in self.native_uids:
+                await self._link_resolved_tag(spool_id, uid_norm, tag_format)
+
             created = False
-            if spool_id is None and save and metadata and metadata.get("material"):
+            if spool_id is None and save and (filament is not None or (metadata and metadata.get("material"))):
                 # Tag isn't registered but carried usable filament metadata and
                 # auto-create is enabled: build the vendor/filament/spool now and
                 # register this UID against the new spool.
-                new_id = await self._create_spool_from_metadata(metadata, uid_norm)
+                new_id = await self._create_spool_from_metadata(metadata, uid_norm, prefer_db_temps, filament)
                 if new_id is not None:
                     # Targeted cache insert - no full rebuild (see _cache_insert_spool)
                     spool_info = await self._fetch_spool_info(new_id)
@@ -1098,7 +2029,15 @@ class MmuServer:
                 now = time.monotonic()
                 self.uid_miss_cache = {u: exp for u, exp in self.uid_miss_cache.items() if exp > now}
                 self.uid_miss_cache[uid_norm] = now + NFC_UID_MISS_TTL
-                await self._log_n_send(f"NFC: unknown tag {uid_norm} - not registered against any spool in Spoolman", silent=silent)
+                if filament is not None:
+                    # Always shown: the tag is known, just not to a spool
+                    name = str(filament.get('name') or filament['id']).replace("'", "") # MMU_LOG MSG='...' quoting
+                    await self._log_n_send(
+                        f'Warning: tag {uid_norm} is assigned to filament "{name}" (id {filament["id"]}) in Spoolman. '
+                        + ("Couldn't create a spool for it - see moonraker.log" if save else
+                           "Link it to a spool, or enable spoolman_nfc_auto_create to create one"))
+                else:
+                    await self._log_n_send(f"NFC: unknown tag {uid_norm} - not registered against any spool in Spoolman", silent=silent)
                 # Definitive miss. For a shared-reader lookup signal NEXT_SPOOLID=-2
                 # so Klipper releases the guard WITHOUT re-reading (a re-scan of the
                 # same unregistered tag won't help and would just loop).
@@ -1154,11 +2093,13 @@ class MmuServer:
     # (donkie.github.io) and degrades gracefully to the module-level fallbacks.
     # ══════════════════════════════════════════════════════════════════════════
 
-    async def _create_spool_from_metadata(self, metadata, uid_norm) -> int | None:
+    async def _create_spool_from_metadata(self, metadata, uid_norm, prefer_db_temps=False, filament=None) -> int | None:
         '''
-        Create a Spoolman vendor -> filament -> spool from parsed tag metadata.
-        Returns the new spool_id, or None if the metadata is insufficient or any
-        Spoolman call fails.
+        Create a spool for an unregistered tag and link the tag to it. With 'filament'
+        (the tag is linked to that filament in Spoolman) the spool is of that filament
+        and the tag moves to it; otherwise vendor -> filament -> spool come from parsed
+        tag metadata. Returns the new spool_id, or None if the metadata is insufficient
+        or any Spoolman call fails.
 
         'metadata' is the flat dict produced by the Klipper-side tag parser
         (keys: material, material_detail, color_hex, brand, weight_g,
@@ -1166,6 +2107,22 @@ class MmuServer:
         tag_format, is_bambu, ...). The UID is written into the spool's
         '{MMU_RFID_FIELD}' extra field at creation time.
         '''
+        metadata = metadata if isinstance(metadata, dict) else {}
+        if filament is not None:
+            # Filament already known: move the tag off it before the new spool links it
+            filament_id = filament['id']
+            weight = self._to_float(metadata.get("weight_g"), None) or self._to_float(filament.get("weight"), DEFAULT_SPOOL_WEIGHT_G)
+            if not await self._unlink_native_tag(filament_id, uid_norm, kind='filament'):
+                return None
+            spool_id = await self._create_spool(filament_id, metadata, uid_norm, weight, None, require_link=True)
+            if spool_id is None:
+                ok, _ = await self._link_native_tag(filament_id, uid_norm, metadata.get("tag_format"), kind='filament') # Put it back
+                if not ok:
+                    logging.error(f"NFC: tag {uid_norm} could not be put back on filament {filament_id}")
+            else:
+                logging.info(f"NFC: tag {uid_norm} moved from filament {filament_id} to new spool {spool_id}")
+            return spool_id
+
         material = str(metadata.get("material") or "").strip()
         if not material:
             logging.info("NFC: auto-create skipped - tag metadata has no material")
@@ -1189,17 +2146,27 @@ class MmuServer:
         if canonical_color_hex:
             color_hex = canonical_color_hex
 
+        # 1b. Any other brand: the manufacturer's entry in SpoolmanDB, by brand, material
+        # and colour. Its temperatures replace the tag's only with prefer_db_temps.
+        db_entry = bambu_match
+        if db_entry is None:
+            db_entry = await self._match_spoolmandb_filament(brand, material, color_hex, metadata)
+            if db_entry is not None:
+                density = self._to_float(db_entry.get("density"), density)
+                brand = str(db_entry.get("manufacturer") or brand)
+
         # 2. Vendor (find or create, with Generic fallback)
         vendor_id, vendor_name = await self._resolve_vendor(brand, is_bambu)
 
         # 3+4. Filament (find existing or create from tag + SpoolmanDB data)
         filament_id = await self._find_or_create_filament(
-            metadata, color_hex, density, diameter, weight, vendor_id, vendor_name, bambu_match)
+            metadata, color_hex, density, diameter, weight, vendor_id, vendor_name,
+            db_entry, db_temps_win=prefer_db_temps and bambu_match is None and db_entry is not None)
         if filament_id is None:
             return None
 
         # 5. Spool, with the UID written inline into the extra field
-        return await self._create_spool(filament_id, metadata, uid_norm, weight, bambu_match)
+        return await self._create_spool(filament_id, metadata, uid_norm, weight, db_entry)
 
 
     async def _resolve_density(self, material, color_hex, material_id, is_bambu):
@@ -1298,15 +2265,21 @@ class MmuServer:
 
 
     async def _find_or_create_filament(self, metadata, color_hex, density,
-                                       diameter, weight, vendor_id, vendor_name, bambu_match) -> int | None:
+                                       diameter, weight, vendor_id, vendor_name, db_entry,
+                                       db_temps_win=False) -> int | None:
         '''
-        Find an existing filament (by Bambu external_id, then material + vendor
+        Find an existing filament (by SpoolmanDB external_id, then material + vendor
         with colour preference) or create one from tag + SpoolmanDB metadata.
+        'db_entry' is the matching SpoolmanDB entry (Bambu or any brand), or None;
+        db_temps_win makes its temperatures replace the tag's instead of filling gaps.
         Returns filament_id, or None on failure.
         '''
         base = self.spoolman.spoolman_url
         material = str(metadata.get("material") or "").strip()
         material_id = str(metadata.get("material_id") or "").strip() or None
+        if material_id is None and db_entry is not None:
+            # The SpoolmanDB id, as Spoolman stores it when a filament is imported from it
+            material_id = str(db_entry.get("id") or "").strip() or None
 
         # --- Search by Bambu SKU (external_id) first ---
         if material_id:
@@ -1327,17 +2300,20 @@ class MmuServer:
             return None
         items = resp.json()
         if isinstance(items, list) and items:
-            if color_hex:
-                for f in items:
-                    if str(f.get("color_hex") or "").upper() == color_hex:
-                        return int(f["id"])
-            return int(items[0]["id"])
+            if not color_hex:
+                return int(items[0]["id"])
+            for f in items:
+                if str(f.get("color_hex") or "").upper() == color_hex:
+                    return int(f["id"])
+            # The tag carries a color that none of the existing filaments of this
+            # material (+ vendor) has. Fall through and create a filament for it
+            # instead of attaching the spool to an unrelated color.
 
         # --- Create: tag data first, filling gaps from SpoolmanDB (Bambu) ---
         # Vendor is stored separately (vendor_id), so keep it OUT of the filament
         # name - this keeps a spool-resolved gate's name consistent with the
         # metadata-only gate-map path (which also stores vendor separately).
-        db_name = str(bambu_match.get("name") or "").strip() if bambu_match else ""
+        db_name = str(db_entry.get("name") or "").strip() if db_entry else ""
         name = db_name or str(metadata.get("material_detail") or material).strip().replace("_", " ")
 
         body = {
@@ -1362,13 +2338,21 @@ class MmuServer:
         min_temp = metadata.get("min_temp")
         max_temp = metadata.get("max_temp")
         bed_temp = metadata.get("bed_temp")
-        if bambu_match is not None:
+        if db_temps_win:
+            # One manufacturer's value: it replaces the tag's range
+            db_temp = self._to_int_safe(db_entry.get("extruder_temp"))
+            if db_temp is not None:
+                min_temp = max_temp = db_temp
+            db_bed = self._to_int_safe(db_entry.get("bed_temp"))
+            if db_bed is not None:
+                bed_temp = db_bed
+        elif db_entry is not None:
             if min_temp is None:
-                min_temp = bambu_match.get("extruder_temp")
+                min_temp = db_entry.get("extruder_temp")
             if max_temp is None:
-                max_temp = bambu_match.get("extruder_temp_max")
+                max_temp = db_entry.get("extruder_temp_max")
             if bed_temp is None:
-                bed_temp = bambu_match.get("bed_temp")
+                bed_temp = db_entry.get("bed_temp")
         ext_min = self._to_int_safe(min_temp)
         ext_max = self._to_int_safe(max_temp)
         bed     = self._to_int_safe(bed_temp)
@@ -1395,18 +2379,19 @@ class MmuServer:
         return int(created["id"])
 
 
-    async def _create_spool(self, filament_id, metadata, uid_norm, weight, bambu_match) -> int | None:
+    async def _create_spool(self, filament_id, metadata, uid_norm, weight, db_entry, require_link=False) -> int | None:
         '''
         Create a Spoolman spool for filament_id, writing the RFID UID into the
         '{MMU_RFID_FIELD}' extra field inline (so no follow-up PATCH is needed -
         the field already exists, created during _init_spoolman). Returns the new
-        spool_id, or None on failure.
+        spool_id, or None on failure. With require_link a failed native tag link
+        deletes the new spool and fails, so the caller can restore the tag.
         '''
         base = self.spoolman.spoolman_url
 
         spool_weight = metadata.get("spool_weight_g")
-        if spool_weight is None and bambu_match is not None:
-            spool_weight = bambu_match.get("spool_weight")
+        if spool_weight is None and db_entry is not None:
+            spool_weight = db_entry.get("spool_weight")
         tray_uid = self._valid_tray_uid(metadata.get("tray_uid"))
 
         # A freshly registered tag is assumed to be a full spool: remaining_weight
@@ -1414,8 +2399,9 @@ class MmuServer:
         body = {
             "filament_id": int(filament_id),
             "remaining_weight": float(weight),
-            "extra": {MMU_RFID_FIELD: json.dumps(uid_norm)},
         }
+        if self._use_extra_uids:
+            body["extra"] = {MMU_RFID_FIELD: json.dumps(uid_norm)}
         sw = self._to_float(spool_weight, None)
         if sw is not None:
             body["spool_weight"] = sw
@@ -1431,7 +2417,17 @@ class MmuServer:
         if not isinstance(created, dict) or created.get("id") is None:
             logging.warning(f"NFC: spool create returned unexpected response: {created!r}")
             return None
-        return int(created["id"])
+        spool_id = int(created["id"])
+        if self.spoolman_has_tags:
+            # Not fatal - the tag can be linked again later
+            ok, conflict = await self._link_native_tag(spool_id, uid_norm, metadata.get("tag_format"))
+            if not ok and require_link:
+                logging.error(f"NFC: native tag link for {uid_norm} failed - removing new spool {spool_id}")
+                await self.http_client.request(method="DELETE", url=f"{base}/v1/spool/{spool_id}", body=None)
+                return None
+            if not ok:
+                logging.warning(f"NFC: spool {spool_id} created but native tag link for {uid_norm} failed: {conflict}")
+        return spool_id
 
 
     def _cache_insert_spool(self, spool_info) -> int:
@@ -1446,8 +2442,10 @@ class MmuServer:
         mmu_gate = int(extra.get(MMU_GATE_FIELD, -1))
         filament_attr = self._get_filament_attr(spool_info)
         self.spool_location[spool_id] = (printer_name, mmu_gate, filament_attr)
-        for uid in self._get_uid_list_from_extra(extra):
+        self.spool_records[spool_id] = spool_info
+        for uid in self._parse_uid_list(filament_attr['rfids']):
             self.uid_to_spool_id[uid] = spool_id
+        self.native_uids.update(self._get_native_uid_list(spool_info))
         return spool_id
 
 
@@ -1489,10 +2487,85 @@ class MmuServer:
         return result
 
 
+    async def _fetch_spoolmandb_filaments(self) -> list:
+        '''
+        Fetch + cache Spoolman's copy of SpoolmanDB (every manufacturer's filaments),
+        from the Spoolman server rather than the internet. Returns [] on failure or an
+        empty list; only a non-empty list is cached, so a later scan retries.
+        '''
+        if self._spoolmandb_filaments:
+            return self._spoolmandb_filaments
+        filaments = []
+        try:
+            resp = await self.http_client.get(url=f"{self.spoolman.spoolman_url}/v1/external/filament")
+            if resp.has_error():
+                raise RuntimeError(f"HTTP {resp.status_code}")
+            raw = resp.json()
+            if isinstance(raw, list):
+                filaments = [f for f in raw if isinstance(f, dict)]
+            logging.info(f"NFC: SpoolmanDB filaments loaded from Spoolman ({len(filaments)} entries)")
+        except Exception as e:
+            logging.info(f"NFC: SpoolmanDB filaments fetch failed ({e}); tag data only")
+        self._spoolmandb_filaments = filaments or None
+        return filaments
+
+
+    @staticmethod
+    def _brand_key(name):
+        '''Brand as compared with SpoolmanDB manufacturers: case and punctuation ignored.'''
+        return re.sub(r'[^0-9a-z]', '', str(name or '').lower())
+
+
+    @staticmethod
+    def _color_distance(hex_a, hex_b):
+        '''RGB distance between two 6-digit hex colours, None if either is unusable.'''
+        try:
+            a = [int(hex_a[i:i + 2], 16) for i in (0, 2, 4)]
+            b = [int(hex_b[i:i + 2], 16) for i in (0, 2, 4)]
+        except (TypeError, ValueError, IndexError):
+            return None
+        return sum((x - y) ** 2 for x, y in zip(a, b)) ** 0.5
+
+
+    async def _match_spoolmandb_filament(self, brand, material, color_hex, metadata):
+        '''
+        The SpoolmanDB entry for a tag of any brand: same manufacturer and material, and
+        the closest colour within SPOOLMANDB_COLOR_DISTANCE (an app's colour picker rarely
+        gives the exact hex). Among equally close entries, the one whose name shares the
+        most words with the tag's material detail wins. Returns the entry or None.
+        '''
+        brand_key = self._brand_key(brand)
+        if not brand_key or brand_key == "generic" or not color_hex:
+            return None
+        material_lower = material.lower().strip()
+        detail_words = set(re.findall(r'[0-9a-z]+', str(metadata.get("material_detail") or "").lower()))
+        best = None
+        for entry in await self._fetch_spoolmandb_filaments():
+            if self._brand_key(entry.get("manufacturer")) != brand_key:
+                continue
+            if str(entry.get("material") or "").lower().strip() != material_lower:
+                continue
+            hexes = [entry.get("color_hex")] + list(entry.get("color_hexes") or [])
+            distances = [d for d in (self._color_distance(color_hex, str(h or "").lstrip("#").upper())
+                                     for h in hexes) if d is not None]
+            if not distances or min(distances) > SPOOLMANDB_COLOR_DISTANCE:
+                continue
+            words = set(re.findall(r'[0-9a-z]+', str(entry.get("name") or "").lower()))
+            rank = (min(distances), -len(detail_words & words))
+            if best is None or rank < best[0]:
+                best = (rank, entry)
+        if best is None:
+            logging.info(f"NFC: no SpoolmanDB filament for {brand!r} {material!r} #{color_hex}")
+            return None
+        logging.info(f"NFC: SpoolmanDB match {best[1].get('id')!r} for {brand!r} {material!r} "
+                     f"#{color_hex} (colour distance {best[0][0]:.0f})")
+        return best[1]
+
+
     async def _fetch_spoolmandb_bambu(self) -> list:
         '''
         Fetch + cache the SpoolmanDB Bambu Lab filament list (bambulab.json) and
-        the top-level manufacturer name (used for vendor normalisation). Returns
+        the top-level manufacturer name (used for vendor normalization). Returns
         [] on failure (cached so it isn't retried on every scan).
         '''
         if self._spoolmandb_bambu is not None:
@@ -1561,6 +2634,35 @@ class MmuServer:
         return None
 
 
+    async def _set_native_uids(self, spool_id, native_uids, final_uids, silent=False) -> bool:
+        '''
+        Make the spool's native tags exactly final_uids. A tag on another spool is
+        moved here; one on a filament is refused
+        '''
+        for uid in [u for u in native_uids if u not in final_uids]:
+            if not await self._unlink_native_tag(spool_id, uid):
+                await self._log_n_send(f"NFC: failed to unlink tag {uid} from spool {spool_id}. See moonraker.log for details.", error=True, silent=silent)
+                return False
+        for uid in [u for u in final_uids if u not in native_uids]:
+            ok, conflict = await self._link_native_tag(spool_id, uid)
+            if not ok and conflict is not None and conflict.get('spool_id') is not None:
+                other_spool_id = conflict['spool_id']
+                await self._log_n_send(f"NFC: tag {uid} was linked to spool {other_spool_id} - moving it to spool {spool_id}", silent=silent)
+                if await self._unlink_native_tag(other_spool_id, uid):
+                    ok, conflict = await self._link_native_tag(spool_id, uid)
+            if not ok:
+                if conflict is not None and conflict.get('filament_id') is not None:
+                    reason = (f"it identifies filament {conflict['filament_id']} in Spoolman - "
+                              f"unlink it from the filament first if it belongs to this spool")
+                elif conflict is not None:
+                    reason = conflict.get('message', 'it is linked elsewhere')
+                else:
+                    reason = "see moonraker.log for details"
+                await self._log_n_send(f"NFC: can't link tag {uid} to spool {spool_id}: {reason}", error=True, silent=silent)
+                return False
+        return True
+
+
     async def set_spool_uid(self, spool_id=None, uid=None, append=False, silent=False, gate=None) -> bool:
         '''
         Write NFC/RFID tag UID(s) onto a spool record in Spoolman, so future
@@ -1596,15 +2698,25 @@ class MmuServer:
                 await self._log_n_send("NFC: APPEND=1 needs a tag UID to add", error=True, silent=silent)
                 return False
 
-            if append:
+            # Native mode needs the live record to know what to unlink
+            native_uids = []
+            if append or self.spoolman_has_tags:
                 spool_info = await self._fetch_spool_info(spool_id)
                 if spool_info is None:
                     await self._log_n_send(f"NFC: SpoolId {spool_id} not found", error=True, silent=silent)
                     return False
-                existing_uids = self._get_uid_list_from_extra(spool_info.get('extra'))
+                native_uids = self._get_native_uid_list(spool_info)
+                existing_uids = self._get_spool_uid_list(spool_info)
+            if append:
                 final_uids = existing_uids + [u for u in new_uids if u not in existing_uids]
             else:
                 final_uids = new_uids
+
+            if self.spoolman_has_tags:
+                if not await self._set_native_uids(spool_id, native_uids, final_uids, silent=silent):
+                    return False
+                self.native_uids.difference_update(native_uids)
+                self.native_uids.update(final_uids)
 
             # A UID that's already claimed by a different spool is silently moved
             # over - make that visible, and strip it from the OTHER spool's own
@@ -1614,39 +2726,42 @@ class MmuServer:
                 other_spool_id = self.uid_to_spool_id.get(u)
                 if other_spool_id is None or other_spool_id == spool_id:
                     continue
-                await self._log_n_send(f"NFC: tag {u} was registered to spool {other_spool_id} - moving it to spool {spool_id}", silent=silent)
+                if not self.spoolman_has_tags: # Native path already logged it
+                    await self._log_n_send(f"NFC: tag {u} was registered to spool {other_spool_id} - moving it to spool {spool_id}", silent=silent)
                 other_info = await self._fetch_spool_info(other_spool_id)
                 if other_info is None:
                     continue
-                other_uids = [x for x in self._get_uid_list_from_extra(other_info.get('extra')) if x != u]
-                other_resp = await self.http_client.request(
-                    method="PATCH",
-                    url=f"{self.spoolman.spoolman_url}/v1/spool/{other_spool_id}",
-                    body={'extra': {MMU_RFID_FIELD: json.dumps(','.join(other_uids))}}
-                )
-                if other_resp.has_error():
-                    logging.warning(f"NFC: failed to strip moved tag {u} from its previous spool {other_spool_id}: {self.spoolman._get_response_error(other_resp)}")
-                    continue
+                if self._use_extra_uids:
+                    other_uids = [x for x in self._get_uid_list_from_extra(other_info.get('extra')) if x != u]
+                    if not await self._write_extra_uids(other_spool_id, other_uids):
+                        logging.warning(f"NFC: failed to strip moved tag {u} from its previous spool {other_spool_id}")
+                        continue
                 if other_spool_id in self.spool_location:
                     printer, other_gate, filament_attr = self.spool_location[other_spool_id]
-                    filament_attr['rfids'] = ','.join(other_uids)
+                    filament_attr['rfids'] = ','.join([x for x in self._get_spool_uid_list(other_info) if x != u])
                     self.spool_location[other_spool_id] = (printer, other_gate, filament_attr)
 
-            data = {'extra': {MMU_RFID_FIELD: json.dumps(','.join(final_uids))}}
-            response = await self.http_client.request(
-                method="PATCH",
-                url=f"{self.spoolman.spoolman_url}/v1/spool/{spool_id}",
-                body=data
-            )
-            if response.status_code == 404:
-                logging.error(f"'{self.spoolman.spoolman_url}/v1/spool/{spool_id}' not found")
-                await self._log_n_send(f"NFC: SpoolId {spool_id} not found", error=True, silent=silent)
-                return False
-            elif response.has_error():
-                err_msg = self.spoolman._get_response_error(response)
-                logging.error(f"Attempt to register tag failed: {err_msg}")
-                await self._log_n_send(f"NFC: Failed to register tag(s) {','.join(new_uids)} on spool {spool_id}. See moonraker.log for details.", error=True, silent=silent)
-                return False
+            if self._use_extra_uids:
+                data = {'extra': {MMU_RFID_FIELD: json.dumps(','.join(final_uids))}}
+                response = await self.http_client.request(
+                    method="PATCH",
+                    url=f"{self.spoolman.spoolman_url}/v1/spool/{spool_id}",
+                    body=data
+                )
+                if self.spoolman_has_tags:
+                    # Native links succeeded; the extra field is only a mirror
+                    if response.has_error():
+                        logging.warning(f"NFC: tags linked natively on spool {spool_id} but mirroring to the "
+                                        f"'{MMU_RFID_FIELD}' extra field failed: {self.spoolman._get_response_error(response)}")
+                elif response.status_code == 404:
+                    logging.error(f"'{self.spoolman.spoolman_url}/v1/spool/{spool_id}' not found")
+                    await self._log_n_send(f"NFC: SpoolId {spool_id} not found", error=True, silent=silent)
+                    return False
+                elif response.has_error():
+                    err_msg = self.spoolman._get_response_error(response)
+                    logging.error(f"Attempt to register tag failed: {err_msg}")
+                    await self._log_n_send(f"NFC: Failed to register tag(s) {','.join(new_uids)} on spool {spool_id}. See moonraker.log for details.", error=True, silent=silent)
+                    return False
 
             # Update caches to reflect the new UID association
             self.uid_to_spool_id = {u: sid for u, sid in self.uid_to_spool_id.items() if sid != spool_id}
@@ -1743,6 +2858,57 @@ class MmuServer:
             await self._log_n_send(msg)
 
 
+    async def td1_request(self, request_id: int, serial: str = "",
+                          reset: bool = False) -> None:
+        '''
+        Replies to the mmu/td1 webhook endpoint, never the G-code queue: Happy Hare needs
+        the result during a command already running, so a queued reply would deadlock
+        behind it. klippy_apis._send_klippy_request() is private because Moonraker offers
+        no public equivalent for a custom endpoint; switch if one appears.
+
+        Needs machine.td1.data / machine.td1.reboot and the internal API transport. Any
+        of that missing comes back as an error string rather than raising, so Happy Hare
+        sees "bridge unavailable" instead of the component failing to load.
+        request_id: Klipper transaction id; serial/reset: reboot one device and await it
+        '''
+        devices = {}
+        error = None
+        try:
+            transport = self.server.lookup_component("internal_transport")
+            if reset:
+                response = await asyncio.wait_for(
+                    transport.call_method("machine.td1.reboot", {"serial": serial}), 5.)
+                if response.get("status") != "ok":
+                    raise ValueError("TD-1 reboot rejected")
+                deadline = time.monotonic() + 25.
+                while True:
+                    await asyncio.sleep(.5)
+                    response = await asyncio.wait_for(
+                        transport.call_method("machine.td1.data"), 5.)
+                    devices = response.get("devices", {})
+                    if serial in devices and not devices[serial].get("error"):
+                        break
+                    if time.monotonic() >= deadline:
+                        raise ValueError("TD-1 reboot recovery timed out")
+            else:
+                response = await asyncio.wait_for(
+                    transport.call_method("machine.td1.data"), 5.)
+                devices = response.get("devices", {})
+        except asyncio.TimeoutError:
+            error = "TD-1 request timed out"
+        except (ValueError, KeyError, AttributeError, TypeError) as exc:
+            # Missing component or endpoint, or a malformed response - "no usable bridge"
+            error = str(exc) or type(exc).__name__
+        except Exception as exc:
+            logging.exception("MMU: unexpected TD-1 bridge failure")
+            error = str(exc) or type(exc).__name__
+        try:
+            await self.klippy_apis._send_klippy_request(
+                "mmu/td1", {"request_id": request_id, "devices": devices, "error": error})
+        except Exception:
+            # Klipper went away. Happy Hare's own deadline covers the silence
+            logging.exception("MMU: could not deliver TD-1 response %s" % request_id)
+
     async def push_lane_data(self, gate_ids):
         '''
         Pushes lane data to Moonraker database for slicer integration (OrcaSlicer)
@@ -1758,6 +2924,7 @@ class MmuServer:
             gate_material = mmu.get('gate_material', [])
             gate_vendor = mmu.get('gate_vendor', [])
             gate_color = mmu.get('gate_color', [])
+            gate_td = mmu.get('gate_td', [])
             gate_temperature = mmu.get('gate_temperature', [])
             gate_status = mmu.get('gate_status', [])
             gate_filament_name = mmu.get('gate_filament_name', [])
@@ -1775,7 +2942,9 @@ class MmuServer:
 
                 # A gate can have valid local filament metadata without a Spoolman spool
                 gate_status_val = gate_status[gate] if gate < len(gate_status) else -1
-                is_empty = gate_status_val in [-1, 0]
+                gate_material_val = gate_material[gate] if gate < len(gate_material) else ''
+                # An unknown gate still holds the filament the gate map records for it
+                is_empty = gate_status_val == 0 or (gate_status_val == -1 and spool_id <= 0 and not gate_material_val)
 
                 if is_empty:
                     # Empty gate format
@@ -1799,11 +2968,11 @@ class MmuServer:
                         "vendor_name": (gate_vendor[gate] if gate < len(gate_vendor) else None) or spool_attrs.get('vendor', None) or None,
                         "name": (gate_filament_name[gate] if gate < len(gate_filament_name) else None) or spool_attrs.get('name', None) or None,
                         "color": gate_color[gate] if gate < len(gate_color) else None,
-                        "td": None, # we don't currently capture transmission distance and isn't standard in spoolman
+                        "td": gate_td[gate] if gate < len(gate_td) else None,
                         "material": gate_material[gate] if gate < len(gate_material) else None,
                         "bed_temp": spool_attrs.get('bed_temp', None) or None,
                         "nozzle_temp": gate_temperature[gate] if gate < len(gate_temperature) else 200,
-                        "scan_time": None,
+                        "scan_time": None, # Happy Hare does not record when a gate was measured
                         "lane": str(lane), # currently orca reads this as a string, but it is actually an int representing the gate number
                         "spool_id": spool_id if spool_id > 0 else None,
                         "filament_id": spool_attrs.get('filament_id', None) or None
@@ -1855,6 +3024,12 @@ class MmuServer:
     def setup_placeholder_processor(self, config):
         args = " -m" if config.getboolean("enable_file_preprocessor", True) else ""
         args += " -n" if config.getboolean("enable_toolchange_next_pos", True) else ""
+
+        average_toolchange_time = config.getfloat("average_toolchange_time", 0.0)
+
+        if average_toolchange_time > 0:
+            args += f" -a {average_toolchange_time}"
+
         from .file_manager import file_manager
         file_manager.METADATA_SCRIPT = os.path.abspath(__file__) + args
 
@@ -1874,10 +3049,11 @@ def load_component(config):
 # ══════════════════════════════════════════════════════════════════════════
 
 AUTHORZIED_SLICERS = ['PrusaSlicer', 'SuperSlicer', 'OrcaSlicer', 'BambuStudio']
+SLICER_ALIASES = {'Creality_Print': 'OrcaSlicer'} # Orca forks that share Orca's comment keys
 
 HAPPY_HARE_FINGERPRINT = "; processed by HappyHare"
 MMU_REGEX = r"^" + HAPPY_HARE_FINGERPRINT
-SLICER_REGEX = r"^;.*generated by ([a-z]*) .*$|^; (BambuStudio) .*$"
+SLICER_REGEX = r"^;.*generated by ([a-z_]*) .*$|^; (BambuStudio) .*$"
 ORCASLICER_VERSION_REGEX = r"^;\s*generated by OrcaSlicer\s+(\d+(?:\.\d+){0,3})"
 
 TOOL_DISCOVERY_REGEX = r"((^MMU_CHANGE_TOOL(_STANDALONE)? .*?TOOL=)|(^T))(?P<tool>\d{1,2})"
@@ -1910,6 +3086,12 @@ FLUSH_MULTIPLIER_REGEX = r"^;\s*flush_multiplier\s*=\s*(.*)$" #flush multiplier 
 
 FILAMENT_NAMES_REGEX = r"^;\s*(filament_settings_id)\s*=\s*(.*)$"
 METADATA_FILAMENT_NAMES = "!filament_names!"
+
+# OrcaSlicer marks virtual (mixed) filament slots in the gcode header via a per-slot
+# boolean mask. Mixed slots never appear as T-numbers in the body (they resolve to their
+# physical components), but they DO inflate the per-slot metadata lists below, causing a
+# false "too many extruders" error when the count exceeds the MMU's gate count.
+FILAMENT_IS_MIXED_REGEX = r"^;\s*filament_is_mixed\s*=\s*(.*)$"
 
 # Detection for next pos processing and slicer parameters
 T_PATTERN  = r'^T(\d+)((?:\s+(?:SLICER_PURGE|SLICER_RETRACTION|SLICER_FW_RETRACTION)=[^\s;]+)*)\s*(?:;.*)?$'
@@ -1972,6 +3154,10 @@ def parse_gcode_file(file_path):
     filament_names = []
     flush_multiplier = 1.0 # Initialize flush_multiplier to 1.0
 
+    is_mixed_mask = []
+    found_is_mixed = False
+    is_mixed_regex = re.compile(FILAMENT_IS_MIXED_REGEX)
+
     with open(file_path, 'r') as in_file:
         for line in in_file:
             if not line.startswith(";"):
@@ -1982,6 +3168,7 @@ def parse_gcode_file(file_path):
                 match = slicer_regex.match(line)
                 if match:
                     slicer = match.group(1) or match.group(2)
+                    slicer = SLICER_ALIASES.get(slicer, slicer)
 
             # Capture OrcaSlicer version (numeric prefix only, e.g. 2.3.2 from 2.3.2-dev)
             if orca_version is None:
@@ -2121,6 +3308,49 @@ def parse_gcode_file(file_path):
                         filament_names.extend(filament_names_csv)
                         found_filament_names = True
 
+                # !filament_is_mixed! processing (OrcaSlicer virtual-slot mask)
+                if not found_is_mixed:
+                    match = is_mixed_regex.match(line)
+                    if match:
+                        is_mixed_mask = [int(t.strip()) for t in match.group(1).split(",")]
+                        found_is_mixed = True
+
+    # Drop virtual (mixed) filament slots so per-tool metadata reflects only physical
+    # tools. Mixed slots never appear as T-numbers in the body (they resolve to their
+    # physical components), but they DO inflate the per-slot lists, making len(colors)
+    # exceed the MMU gate count and trip MMU_START_SETUP's "too many extruders" check.
+    if found_is_mixed and is_mixed_mask:
+        n = len(is_mixed_mask)
+        if n == len(colors):
+            keep = [i for i, m in enumerate(is_mixed_mask) if not m]
+            colors = [colors[i] for i in keep]
+            if len(temps) == n:
+                temps = [temps[i] for i in keep]
+            if len(materials) == n:
+                materials = [materials[i] for i in keep]
+            if len(filament_names) == n:
+                filament_names = [filament_names[i] for i in keep]
+
+            # Rebuild the purge volumes list to drop the virtual slots, keeping its
+            # shape consistent with the reduced tool count so MMU_SLICER_TOOL_MAP can
+            # parse it (it accepts 1, N, 2N or N*N values).
+            pv = purge_volumes
+            if pv:
+                n_pv = len(pv)
+                if n_pv == 1:
+                    pass  # single value; unchanged
+                elif n_pv == n:
+                    purge_volumes = [pv[i] for i in keep]
+                elif n_pv == n * 2:
+                    purge_volumes = [pv[i] for i in keep] + [pv[n + i] for i in keep]
+                elif n_pv == n * n:
+                    M = len(keep)
+                    purge_volumes = [
+                        pv[keep[y] + keep[x] * n]
+                        for x in range(M) for y in range(M)
+                    ]
+                # Unknown shape: leave unchanged; MMU will report its own error.
+
     return (has_tools_placeholder or has_total_toolchanges or has_colors_placeholder or has_temps_placeholder or has_materials_placeholder or has_purge_volumes_placeholder or filament_names_placeholder,
             sorted(tools_used), total_toolchanges, colors, temps, materials, purge_volumes, filament_names, slicer)
 
@@ -2149,6 +3379,9 @@ def process_file(input_filename, output_filename, insert_nextpos, tools_used, to
                         outfile.write(f'MMU_CHANGE_TOOL TOOL={tool}{slicer_params} NEXT_POS="{x},{y}" ; T{tool}\n')
                     else:
                         outfile.write(f'MMU_CHANGE_TOOL TOOL={tool}{slicer_params} ; T{tool}\n')
+
+                    maybe_inject_average_toolchange_time(args, outfile)
+
                     for buffered_line in buffer:
                         outfile.write(buffered_line)
                     buffer.clear()
@@ -2167,12 +3400,21 @@ def process_file(input_filename, output_filename, insert_nextpos, tools_used, to
         if buffer:
             outfile.write(f"T{tool}\n")
             outfile.write(f'MMU_CHANGE_TOOL TOOL={tool}{slicer_params} ; T{tool}\n')
+
+            maybe_inject_average_toolchange_time(args, outfile)
+
             for line in buffer:
                 outfile.write(line)
 
         # Finally append "; referenced_tools =" as new metadata (why won't Prusa pick up my PR?)
         outfile.write("; referenced_tools = %s\n" % ",".join(map(str, tools_used)))
 
+def maybe_inject_average_toolchange_time(args, outfile):
+    """Injects average_toolchange_time into the G-Code if configured so klipper_estimator can account for the time it takes to change tools."""
+    average_toolchange_time = getattr(args, 'average_toolchange_time', 0.0)
+
+    if average_toolchange_time > 0:
+        outfile.write(f"; ESTIMATOR_ADD_TIME {average_toolchange_time} Tool Change\n")
 
 def add_placeholder(line, tools_used, total_toolchanges, colors, temps, materials, purge_volumes, filament_names):
     # Ignore comment lines to preserve slicer metadata comments
@@ -2206,14 +3448,16 @@ def main(path, filename, insert_placeholders=False, insert_nextpos=False):
     file_path = os.path.join(path, filename)
     if not os.path.isfile(file_path):
         metadata.logger.info(f"File Not Found: {file_path}")
-        sys.exit(-1)
+        return
     try:
         metadata.logger.info(f"mmu_server: Pre-processing file: {file_path}")
         fname = os.path.basename(file_path)
         if fname.endswith(".gcode") and not gcode_processed_already(file_path):
-            with tempfile.TemporaryDirectory() as tmp_dir_name:
-                tmp_file = os.path.join(tmp_dir_name, fname)
-
+            # Write next to the gcode and os.replace() it so an interrupted run (e.g. Moonraker's
+            # metadata timeout) can't leave a truncated file. /tmp is often a different filesystem
+            real_path = os.path.realpath(file_path)
+            tmp_file = os.path.join(os.path.dirname(real_path), ".%s.mmu_tmp" % os.path.basename(real_path))
+            try:
                 if insert_placeholders:
                     start = time.time()
                     has_placeholder, tools_used, total_toolchanges, colors, temps, materials, purge_volumes, filament_names, slicer = parse_gcode_file(file_path)
@@ -2233,14 +3477,15 @@ def main(path, filename, insert_placeholders=False, insert_nextpos=False):
                     metadata.logger.info("mmu_server: %s took %.2fs" % (",".join(msg), time.time() - start))
 
                     # Move temporary file back in place
-                    if os.path.islink(file_path):
-                        file_path = os.path.realpath(file_path)
-                    if not filecmp.cmp(tmp_file, file_path):
-                        shutil.move(tmp_file, file_path)
+                    if not filecmp.cmp(tmp_file, real_path):
+                        os.replace(tmp_file, real_path)
                     else:
-                        metadata.logger.info(f"Files are the same, skipping replacement of: {file_path} by {tmp_file}")
+                        metadata.logger.info(f"Files are the same, skipping replacement of: {real_path} by {tmp_file}")
                 else:
                     metadata.logger.info(f"No MMU metadata placeholders found in file: {file_path}")
+            finally:
+                if os.path.exists(tmp_file):
+                    os.remove(tmp_file)
 
     except Exception:
         metadata.logger.info(traceback.format_exc())
@@ -2270,6 +3515,7 @@ if __name__ == "__main__":
     parser.add_argument("-o", "--check-objects", dest='check_objects', action='store_true', help="process gcode file for exclude object functionality")
     parser.add_argument("-m", "--placeholders", dest='placeholders', action='store_true', help="process happy hare mmu placeholders")
     parser.add_argument("-n", "--nextpos", dest='nextpos', action='store_true', help="add next position to tool change")
+    parser.add_argument('-a', '--average_toolchange_time', type=float, default=0.0, help='Average tool change time for estimator')
     args = parser.parse_args()
     config: Dict[str, Any] = {}
     if args.config is None:
@@ -2298,6 +3544,14 @@ if __name__ == "__main__":
         config["gcode_dir"] = os.path.abspath(os.path.dirname(__file__))
     enabled_msg = "enabled" if config["check_objects"] else "disabled"
     metadata.logger.info(f"Object Processing is {enabled_msg}")
+
+    # Moonraker cancels with SIGTERM on timeout, exit normally so the temp file is removed
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(-1))
+
+    # A .ufp upload only contains the gcode, so it must be extracted before pre-processing
+    if config.get("ufp_path") is not None:
+        metadata.extract_ufp(config["ufp_path"], os.path.join(config["gcode_dir"], config["filename"]))
+        config["ufp_path"] = None
 
     # Parsing for mmu placeholders and next pos insertion. We do this first so we can add additional metadata
     main(config["gcode_dir"], config["filename"], args.placeholders, args.nextpos)

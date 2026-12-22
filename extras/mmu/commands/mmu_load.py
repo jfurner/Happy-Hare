@@ -45,7 +45,8 @@ class MmuLoadCommand(BaseCommand):
             help_brief=self.HELP_BRIEF,
             help_params=self.HELP_PARAMS,
             help_supplement=self.HELP_SUPPLEMENT,
-            category=CATEGORY_GENERAL
+            category=CATEGORY_GENERAL,
+            toolchange=True
         )
 
     def _run(self, gcmd):
@@ -75,7 +76,7 @@ class MmuLoadCommand(BaseCommand):
                     mmu._note_toolchange("> %s" % mmu.selected_tool_string())
 
                     if extruder_only:
-                        mmu.load_sequence(bowden_move=0., extruder_only=True, purge=do_purge)
+                        mmu._load_extruder_only(do_purge)
 
                     else:
                         mmu._next_tool = mmu.tool_selected # Valid only during the load process - cleared in _continue_after()
@@ -90,7 +91,8 @@ class MmuLoadCommand(BaseCommand):
 
                     mmu._persist_swap_statistics()
 
-        except MmuError as ee:
-            mmu.handle_mmu_error("%s.\nOccurred when loading tool: %s" % (str(ee), mmu._last_toolchange))
+        except (MmuError, mmu.printer.command_error) as ee:
+            ee = mmu.mmu_error_from(ee)
+            mmu.handle_mmu_error(ee.with_context("Occurred when loading tool: %s" % mmu._last_toolchange))
             if mmu.tool_selected == TOOL_GATE_BYPASS:
-                mmu.set_filament_pos_state(FILAMENT_POS_UNKNOWN)
+                mmu._recover_failed_bypass_load()

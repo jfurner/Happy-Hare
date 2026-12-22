@@ -1,4 +1,4 @@
-menu "Blobifier            (_BLOBIFIER)"
+menu "Blobifier                (_BLOBIFIER)"
   visible if MMU_HAS_BLOBIFIER
   forceshow
   help
@@ -6,6 +6,9 @@ menu "Blobifier            (_BLOBIFIER)"
 
     (if disabled but desired, make sure you select "Have Blobifer" option
      under "Purging --->" menu)
+
+  comment "_"
+  comment "_Hardware and General"
 
   config VAR_BLOBIFIER_PURGE_SPD
     float "Purge speed                    "
@@ -65,10 +68,6 @@ menu "Blobifier            (_BLOBIFIER)"
     float "Brush acceleration             "
     default 0
 
-  config VAR_BLOBIFIER_SKEW_CORRECTION
-    float "Skew correction                "
-    default 0.1
-
   config VAR_BLOBIFIER_Y_OFFSET
     float "Y offset                       "
     default 0
@@ -93,6 +92,15 @@ menu "Blobifier            (_BLOBIFIER)"
                               (y)                           that the nozzle scrubs within the
                           brush_front                       brush.
       _____PRINTER _________________________FRONT____
+
+  config VAR_BLOBIFIER_BRUSH_CLEARANCE_X
+    float "Brush X clearance              "
+    default 20
+    help
+      Distance left of brush_start (X) the nozzle parks
+      when approaching or leaving the brush, so it stays
+      clear of the tray and any Filametrix cutter pin.
+      Never moves below X=30.
 
   config VAR_BLOBIFIER_BRUSH_Y_OFFSET
     float "Brush Y offset                 "
@@ -229,14 +237,6 @@ menu "Blobifier            (_BLOBIFIER)"
     float "Minimum blob size              "
     default 125
 
-  config VAR_BLOBIFIER_PURGE_LENGTH
-    float "Default purge length           "
-    default 150
-
-  config VAR_BLOBIFIER_PURGE_LENGTH_MODIFIER
-    float "Purge length modifier          "
-    default 1.0
-
   config VAR_BLOBIFIER_PURGE_LENGTH_ADDITION
     float "Purge length addition          "
     default 0
@@ -283,13 +283,6 @@ menu "Blobifier            (_BLOBIFIER)"
   comment "_"
   comment "_Retraction tuning"
 
-  config VAR_BLOBIFIER_INCLUDE_EXTRUDER_RESIDUAL
-    int "Include extruder residual (0/1)"
-    default 0
-    help
-      Whether to add extruder_filament_remaining to the purge length. Set to 0 if your
-      slicer purge matrix already accounts for nozzle residual to avoid over-purging.
-
   config VAR_BLOBIFIER_PURGE_PULSE_SIZE
     float "Purge pulse size (mm)          "
     default 10
@@ -313,5 +306,52 @@ menu "Blobifier            (_BLOBIFIER)"
   config VAR_BLOBIFIER_PURGE_RETRACT_INTERVAL
     float "Purge retract interval (mm)    "
     default 20
+
+  comment "_"
+  comment "_Hooks and Extensions"
+
+  config VAR_BLOBIFIER_USER_PRE_BLOBIFIER_EXTENSION
+    string "Pre-blobifier extension macro  "
+    default ""
+    help
+      Called at the start of BLOBIFIER, after saving G-code state but before
+      checking homing and quad gantry level status. Use for custom preparation
+      or parking, such as a gantry-mounted nozzle leak stop. Any movement in
+      this macro must handle its own homing checks.
+      Enter the macro name or G-code without surrounding quotes.
+      Leave empty to disable (default).
+
+  config VAR_BLOBIFIER_CLEAN_MACRO
+    string "Nozzle cleaning macro          "
+    default "BLOBIFIER_CLEAN"
+    help
+      Called after purging and before restoring Z. The cleaning macro must
+      handle its own safe descent checks and Z movement.
+      Default BLOBIFIER_CLEAN uses the stock bed-mounted brush routine.
+      Leave empty to skip this cleaning step, for example when using a
+      gantry-mounted brush with the post-blobifier hook instead.
+      Enter the macro name or G-code without surrounding quotes.
+
+  config VAR_BLOBIFIER_USER_POST_PURGE_EXTENSION
+    string "Post-purge extension macro     "
+    default ""
+    help
+      Called after purging and the cleaning macro, before restoring Z.
+      Use to park the nozzle on a gantry-mounted leak stop before the Z move,
+      or for other custom actions at this point in the sequence.
+      Enter the macro name or G-code without surrounding quotes.
+      Leave empty to disable (default).
+
+  config VAR_BLOBIFIER_USER_POST_BLOBIFIER_EXTENSION
+    string "Post-blobifier extension macro "
+    default ""
+    help
+      Called at the end of BLOBIFIER, after tray retraction and G-code state
+      restoration. On a normal purge, Z has already been restored. Use for
+      cleaning on a gantry-mounted brush before returning to the caller.
+      This hook also runs when purging is skipped by the homing or quad gantry
+      level checks; custom movement must handle that case safely.
+      Enter the macro name or G-code without surrounding quotes.
+      Leave empty to disable (default).
 
 endmenu

@@ -131,7 +131,7 @@ class MCU_stepper:
         `forcepos` before each homing move and then measures travel as
         (trig_mcu_pos - init_mcu_pos) * step_dist (extras/mmu_stepper.py:414-459). If the
         teleports counted as movement, every measurement would come back as the homing
-        SEARCH distance instead of the distance actually travelled - which is exactly what
+        SEARCH distance instead of the distance actually traveled - which is exactly what
         MMU_CALIBRATE_SELECTOR used to report.
         """
         self._mcu_position_offset += self._commanded_pos - pos
@@ -141,16 +141,12 @@ class MCU_stepper:
         """
         Register `distance` mm of REAL travel. The counterpart to set_position.
 
-        The fake has no step generation, so nothing else advances the mcu position. The
-        harness drives this from the two places motion actually happens: the fake
-        HomingMove (klippy_root/extras/homing.py) and the plain-move observer
-        (test/hh/bootstrap.py:_on_manual_move).
-
-        Adjusts the OFFSET rather than _commanded_pos on purpose: the commanded position is
-        owned by set_position and mirrors MmuStepper.commanded_pos, so moving it here would
-        make everything that reads get_commanded_position() disagree with Happy Hare.
+        The fake has no step generation, so nothing else advances the stepper. The harness
+        calls this for homing, manual MMU moves, and toolhead extrusion. As in Klipper, travel
+        moves the commanded position and the mcu step count together, so a position read
+        back from the step count partway through a paced move is where the stepper has got to.
         """
-        self._mcu_position_offset += distance
+        self._commanded_pos += distance
 
     def get_commanded_position(self):
         return self._commanded_pos
@@ -158,7 +154,10 @@ class MCU_stepper:
     def get_mcu_position(self, cmd_pos=None):
         if cmd_pos is None:
             cmd_pos = self._commanded_pos
-        return int((cmd_pos + self._mcu_position_offset) / self._step_dist + 0.5)
+        mcu_pos = (cmd_pos + self._mcu_position_offset) / self._step_dist
+        if mcu_pos >= 0.:
+            return int(mcu_pos + 0.5)
+        return int(mcu_pos - 0.5)
 
     def get_past_mcu_position(self, print_time):
         return self.get_mcu_position()

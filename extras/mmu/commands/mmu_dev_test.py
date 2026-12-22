@@ -12,62 +12,14 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 #
 import random, logging, math, ast
+from datetime import datetime, timezone
 
 # Happy Hare imports
 from ...mmu_stepper     import MmuGenericRail
 from ..mmu_constants    import *
 from ..mmu_utils        import MmuError, PurgeVolCalculator, DebugStepperMovement
-from ..mmu_sensor_utils import MmuSensorFactory
+from ..mmu_td1          import measurement
 from .mmu_base_command  import *
-
-
-class SyncStateTest(object):
-    '''
-    This class describes what a sync_state test case is and offers methods to manipulate them.
-    '''
-    def __init__(self, compression_sensor, tension_sensor, compression_state, tension_state, toggle_compression, toggle_tension, triggered_sensor, id):
-        self.compression_sensor = compression_sensor.runout_helper.sensor_enabled
-        self.tension_sensor = tension_sensor.runout_helper.sensor_enabled
-        self.compression_state = compression_state
-        self.tension_state = tension_state
-        self.toggle_compression = toggle_compression
-        self.toggle_tension = toggle_tension
-        self.expected = None
-        self.triggered_sensor = triggered_sensor
-        self.id = id
-        self.set_expected()
-
-    def set_expected(self):
-        '''
-        Return the expected float state with given inputs and current sensor states.
-        '''
-        if self.compression_sensor and self.tension_sensor:
-            if self.compression_state == self.tension_state:
-                self.expected = 0.
-            elif self.compression_state and not self.tension_state:
-                self.expected = 1.
-            elif not self.compression_state and self.tension_state:
-                self.expected = -1.
-        elif self.compression_sensor:
-            if self.compression_state:
-                self.expected = 1.
-            else:
-                self.expected = -1.
-        elif self.tension_sensor:
-            if self.tension_state:
-                self.expected = -1.
-            else:
-                self.expected = 1.
-        else:
-            self.expected = 0.
-
-    def __str__(self):
-        return "compression_sensor=%s, tension_sensor=%s, compression_state=%s, tension_state=%s, toggle_compression=%s, toggle_tension=%s, triggered_sensor=%s" % (
-            self.compression_sensor, self.tension_sensor, self.compression_state, self.tension_state, self.toggle_compression, self.toggle_tension, self.triggered_sensor
-        )
-
-    def __repr__(self):
-        return self.__str__()
 
 
 class MmuTestCommand(BaseCommand):
@@ -84,7 +36,6 @@ class MmuTestCommand(BaseCommand):
     HELP_PARAMS = (
         f"{CMD}: {HELP_BRIEF}\n"
         + "HELP=1 Show this help\n"
-        + "SYNC_STATE=['compression'|'tension'|'both'|'neutral'] Set the sync state ('loop' is disabled - it busy-waits and wedges the reactor)\n"
         + "SYNC_EVENT=[-1.0 ... 1.0] Generate sync feedback event\n"
         + "SEND_PRINTING_EVENT=[0|1] Send mmu:printing or mmu:not_printing event\n"
         + "ACTIVATE_FLOWGUARD=[0|1] Call the flowguard activation/deactivation hooks\n"
@@ -104,6 +55,7 @@ class MmuTestCommand(BaseCommand):
         + "QUIESCE_TEST=1 Quick test of problematic sync changes\n"
         + "SEL_MOVE=1 Selector move. Params: MOVE={mm} SPEED={mm/s} ACCEL={mm/s^2} WAIT=[0|1] LOOP={n}\n"
         + "SEL_HOMING_MOVE=1 Selector homing move. Params: MOVE={mm} SPEED={mm/s} ACCEL={mm/s^2} LOOP={n} ENDSTOP={name}\n"
+        + "RANDOM_SELECT=1 Randomly select configured gates across all units. Params: LOOP={n} (default 10)\n"
         + "SEL_LOAD_TEST=1 Load test selector movements. Params: LOOP={n} HOME=[0|1]\n"
         + "TTC_TEST=1 / TTC_TEST2=1 / TTC_TEST3=1 Provoke known TTC conditions. Params: LOOP={n} MIX=[0|1] DEBUG=[0|1] WAIT=[0|1]\n"
         + "STEPCOMPRESS_TEST=1 Provoke stepcompress error. Params: LOOP={n} MIX=[0|1] DEBUG=[0|1] WAIT=[0|1] SELECT=[0|1] MOTOR={name} STOP_ON_ENDSTOP=[-1|0|1]\n"
@@ -121,6 +73,7 @@ class MmuTestCommand(BaseCommand):
         + "DUMP_ACTIVE_SENSORS=1 Dump raw active sensors map\n"
         + "UPDATE_STATUS={dict} Force override (update) of mmu get_status() with supplied dict. 'OFF' to remove\n"
         + "NFC_READ=1 Simulate an NFC tag read. Params: UID={hex} DEEP=[0|1] GATE={n}(per-gate, else shared) UNIT={n} MATERIAL= BRAND= COLOR= DETAIL= MIN_TEMP= MAX_TEMP=\n"
+        + "TD1_READ=1 Simulate a TD-1 measurement. Params: TD={float} COLOR={rrggbb} GATE={n}(in-path, else off-path) UNIT={n}\n"
         + "NFC_FIELD=1 Classify a tag UID against the gate map (no reader, no motion). Params: GATE={n} UID={hex}\n"
     )
     HELP_SUPPLEMENT = (
@@ -169,329 +122,6 @@ class MmuTestCommand(BaseCommand):
                         mmu.log_always("LAYER1")
                         with mmu.wrap_gear_current(percent=percent/2, reason="Development Test"):
                             mmu.log_always("LAYER2")
-
-            sync_state = gcmd.get('SYNC_STATE', None)
-            if sync_state is not None:
-                have_run_test = True
-
-                # REFUSE 'loop' rather than hang. wait_run() and wait_for_results() below are
-                # `while <cond>: pass` busy-waits sitting inside a gcode handler, so they block
-                # the single reactor greenlet - and the mmu:sync_feedback_finished events they
-                # are waiting on are delivered by MmuSyncFeedback's settle TIMERS, which can
-                # then never fire. It wedges the reactor, on a printer as much as in the test
-                # harness. This used to be unreachable only because the setup below died first
-                # on a stale lookup_object('mmu_sensors'); fixing that made it reachable, so
-                # fail fast until the choreography is rewritten to yield.
-                if sync_state == 'loop':
-                    raise gcmd.error(
-                        "SYNC_STATE=loop is not usable: its result-gathering is a busy-wait "
-                        "that blocks the reactor, so the events it waits for never arrive. "
-                        "Use SYNC_STATE=compression|tension|both|neutral instead."
-                    )
-
-                # The sync feedback sensors belong to the unit's BUFFER, not to MmuSensors
-                # (unit/mmu_buffer.py:60-82), and both the object and its config section are
-                # per-unit. Everything here used to go through a global "mmu_sensors" object
-                # that no longer exists.
-                mmu_unit = mmu.mmu_unit()
-                buffer = getattr(mmu_unit, 'buffer', None)
-                if buffer is None:
-                    raise gcmd.error("Unit '%s' has no mmu_buffer, so there are no sync "
-                                     "feedback sensors to drive" % mmu_unit.name)
-                config = mmu.config.getsection('mmu_buffer %s' % buffer.name)
-                factory = MmuSensorFactory(mmu.printer)
-                sensors_to_remove = {}
-                compression_sensor_filament_present = tension_sensor_filament_present = False
-
-                # Create phony sensors for testing purposes (removed again after the test)
-                def create_test_sensor(sensor_name, button_handler):
-                    return factory.create_mmu_sensor(
-                        config, sensor_name, None, 'test_' + sensor_name + '_pin',
-                        event_delay=0, button_handler=button_handler
-                    )
-
-                def remove_test_sensors():
-                    """
-                    Unregister anything create_test_sensor() made.
-
-                    Runs on EVERY exit path, not just the 'loop' one. It used to live inside
-                    the loop branch, so a second plain SYNC_STATE call died with "mux command
-                    QUERY_FILAMENT_SENSOR SENSOR filament_compression already registered".
-
-                    Keyed off each sensor's OWN name - MmuSensor registers as
-                    "filament_switch_sensor <name>" (mmu_sensor_utils.py:379) - rather than a
-                    reconstructed "<x>_sensor", which stopped matching when that suffix was
-                    dropped.
-                    """
-                    ppins = mmu.printer.lookup_object('pins')
-                    for sensor, sensor_obj in sensors_to_remove.items():
-                        object_name = "filament_switch_sensor %s" % sensor_obj.name
-                        mmu.printer.objects.pop(object_name, None)
-                        config.fileconfig.pop(object_name, None)
-
-                        pin_params = ppins.parse_pin('test_' + sensor + '_pin')
-                        ppins.active_pins.pop(
-                            "%s:%s" % (pin_params['chip_name'], pin_params['pin']), None)
-
-                        for cmd, (__, val) in mmu.gcode.mux_commands.items():
-                            if sensor_obj.name in [k for k in [v for v in val.keys() if v]]:
-                                mmu.gcode.mux_commands[cmd][1].pop(sensor_obj.name)
-                    sensors_to_remove.clear()
-
-                # Use the temporary sensors for the test if the real ones are not present or disabled
-                compression_test_sensor = buffer.compression_sensor
-                if compression_test_sensor is None or not compression_test_sensor.runout_helper.sensor_enabled:
-                    compression_test_sensor = create_test_sensor(
-                        SENSOR_COMPRESSION, buffer.sync_compression_callback)
-                    sensors_to_remove[SENSOR_COMPRESSION] = compression_test_sensor
-
-                tension_test_sensor = buffer.tension_sensor
-                if tension_test_sensor is None or not tension_test_sensor.runout_helper.sensor_enabled:
-                    tension_test_sensor = create_test_sensor(
-                        SENSOR_TENSION, buffer.sync_tension_callback)
-                    sensors_to_remove[SENSOR_TENSION] = tension_test_sensor
-
-                if sync_state == 'loop':
-                    nb_iterations = gcmd.get_int('LOOP', 1000, minval=1, maxval=10000000)
-                    gathered_states = []
-                    tests = []
-                    global finished
-                    finished = False
-                    # save the sensor state
-                    saved_compr = compression_test_sensor.runout_helper.sensor_enabled
-                    saved_tens = tension_test_sensor.runout_helper.sensor_enabled
-
-                    def gather_state(state):
-                        mmu.log_trace(" -- Gathered state: %s" % len(gathered_states))
-                        gathered_states.append(state)
-
-                    def wait_for_results():
-                        while len(gathered_states) < len(tests):
-                            pass
-                        mmu.log_trace(" -- All states were gathered : %s" % len(gathered_states))
-                        display_results()
-                        global finished
-                        finished = True
-
-                    def wait_run():
-                        global finished
-                        while not finished:
-                            pass
-                        finished = False
-
-                    def display_results():
-                        nb_tests_by_expected = {}
-                        # For each configuration print the number of times it was run
-                        mmu.log_debug("Configuration repartition")
-                        nb_hits = {}
-                        for comp in [None, True, False]:
-                            for tens in [None, True, False]:
-                                for t in tests:
-                                    if (comp, tens) not in nb_hits:
-                                        nb_hits.update({(comp, tens): 0})
-                                    if (t.compression_state, t.tension_state) == (comp, tens):
-                                        nb_hits[(comp, tens)] += 1
-                        # Print the hits from most to least frequent
-                        for key, value in sorted(nb_hits.items(), key=lambda item: item[1], reverse=True):
-                            if value:
-                                mmu.log_debug("   compression : %s - tension : %s -> %s" % (key[0], key[1], value))
-
-                        # Group by expected result and print how many tests should result in that state
-                        mmu.log_debug("Expected state repartition")
-                        for expected in [1., 0., -1.]:
-                            count = len([1 for t in tests if t.expected == expected])
-                            mmu.log_debug("   Expected state %s -> %s" % (expected, count))
-                            nb_tests_by_expected.update({expected: count})
-
-                        mismatches = {}
-                        for i, test in enumerate(tests):
-                            if str(test) not in mismatches:
-                                mismatches[str(test)] = {'test': test, 'count': 0}
-                            if test.expected != gathered_states[i]:
-                                mmu.log_debug(
-                                    "MISMATCH on test id:%s (expected : %s) -> %s" %
-                                    (str(test.id), test.expected, gathered_states[i])
-                                )
-                                mmu.log_debug("   Test : %s" % (str(test)))
-                                mismatches[str(test)]['count'] += 1
-
-                        # Display mismatches
-                        nb_mismatches = sum([v['count'] for v in mismatches.values()])
-                        mmu.log_info(
-                            "Total Mismatches: " + str(nb_mismatches) + '/' + str(len(tests)) +
-                            ' (' + str(round(nb_mismatches / len(tests) * 100, 2)) + ' %)'
-                        )
-
-                        if mismatches:
-                            # Sort by most mismatches (highest first)
-                            mismatches = dict(sorted(mismatches.items(), key=lambda item: item[1]['count'], reverse=True))
-                            for test_str, info in mismatches.items():
-                                if info['count']:
-                                    mmu.log_debug(
-                                        "MISMATCH: %s (expected : %s) -> %s" %
-                                        (test_str, info['test'].expected, info['count'])
-                                    )
-
-                            # Summary: which expected state has which percentage of total errors
-                            for expected in [1, 0, -1]:
-                                if nb_tests_by_expected[expected]:
-                                    nb_err_count = sum([
-                                        info['count'] for __, info in mismatches.items()
-                                        if info['test'].expected == expected
-                                    ])
-                                    mmu.log_debug(
-                                        ">>>>>> Expected state " + str(expected) + " -> " +
-                                        str(nb_err_count) + '/' + str(nb_tests_by_expected[expected]) +
-                                        ' (' + str(round(nb_err_count / nb_tests_by_expected[expected] * 100, 2)) + ' %)'
-                                    )
-                                    mmu.log_debug("   Edge detection error repartition")
-                                    # compression rising edge
-                                    count = sum([
-                                        info['count'] for __, info in mismatches.items()
-                                        if info['test'].expected == expected and info['test'].toggle_compression == 'rising edge'
-                                    ])
-                                    if count:
-                                        mmu.log_debug(
-                                            "      " + str(count) + '/' + str(nb_err_count) + ' (' +
-                                            str(round(((count / nb_err_count) if nb_err_count else 0) * 100, 2)) +
-                                            ' %) ' + 'compression rising edge'
-                                        )
-                                    # compression falling edge
-                                    count = sum([
-                                        info['count'] for __, info in mismatches.items()
-                                        if info['test'].expected == expected and info['test'].toggle_compression == 'falling edge'
-                                    ])
-                                    if count:
-                                        mmu.log_debug(
-                                            "      " + str(count) + '/' + str(nb_err_count) + ' (' +
-                                            str(round(((count / nb_err_count) if nb_err_count else 0) * 100, 2)) +
-                                            ' %) ' + 'compression falling edge'
-                                        )
-                                    # tension rising edge
-                                    count = sum([
-                                        info['count'] for __, info in mismatches.items()
-                                        if info['test'].expected == expected and info['test'].toggle_tension == 'rising edge'
-                                    ])
-                                    if count:
-                                        mmu.log_debug(
-                                            "      " + str(count) + '/' + str(nb_err_count) + ' (' +
-                                            str(round(((count / nb_err_count) if nb_err_count else 0) * 100, 2)) +
-                                            ' %) ' + 'tension rising edge'
-                                        )
-                                    # tension falling edge
-                                    count = sum([
-                                        info['count'] for __, info in mismatches.items()
-                                        if info['test'].expected == expected and info['test'].toggle_tension == 'falling edge'
-                                    ])
-                                    if count:
-                                        mmu.log_debug(
-                                            "      " + str(count) + '/' + str(nb_err_count) + ' (' +
-                                            str(round(((count / nb_err_count) if nb_err_count else 0) * 100, 2)) +
-                                            ' %) ' + 'tension falling edge'
-                                        )
-                        else:
-                            mmu.log_info("No mismatches")
-
-                    mmu.printer.register_event_handler("mmu:sync_feedback_finished", gather_state)
-                    mmu.printer.register_event_handler("mmu:test_gen_finished", wait_for_results)
-
-                    # randomly remove tension or compression sensor
-                    for sensor_scenario in ['compression_only', 'tension_only', 'both', 'none']:
-                        if sensor_scenario == 'compression_only':
-                            compression_test_sensor.runout_helper.sensor_enabled = True
-                            tension_test_sensor.runout_helper.sensor_enabled = False
-                        elif sensor_scenario == 'tension_only':
-                            compression_test_sensor.runout_helper.sensor_enabled = False
-                            tension_test_sensor.runout_helper.sensor_enabled = True
-                        elif sensor_scenario == 'both':
-                            compression_test_sensor.runout_helper.sensor_enabled = True
-                            tension_test_sensor.runout_helper.sensor_enabled = True
-                        else:
-                            compression_test_sensor.runout_helper.sensor_enabled = False
-                            tension_test_sensor.runout_helper.sensor_enabled = False
-
-                        mmu.log_info(">>>>>> Testing sensor configuration '%s'" % sensor_scenario)
-
-                        while len(tests) < nb_iterations:
-                            compression_sensor_filament_present = compression_test_sensor.runout_helper.filament_present
-                            tension_sensor_filament_present = tension_test_sensor.runout_helper.filament_present
-                            toggle_compression = "no change"
-                            toggle_tension = "no change"
-
-                            # generate a random sync state (only one sensor changes at a time)
-                            if random.choice([True, False]):
-                                compression_sensor_filament_present = random.choice([True, False])
-                                if compression_sensor_filament_present != compression_test_sensor.runout_helper.filament_present:
-                                    compression_test_sensor.runout_helper.note_filament_present(compression_sensor_filament_present)
-                                    triggered_sensor = "compression"
-                                    toggle_compression = "rising edge" if compression_sensor_filament_present else "falling edge"
-                                    mmu.log_trace(" -- Generated test: %s" % len(tests))
-                                    tests.append(SyncStateTest(
-                                        compression_test_sensor, tension_test_sensor,
-                                        compression_sensor_filament_present, tension_sensor_filament_present,
-                                        toggle_compression, toggle_tension, triggered_sensor, len(tests)
-                                    ))
-                            else:
-                                tension_sensor_filament_present = random.choice([True, False])
-                                if tension_sensor_filament_present != tension_test_sensor.runout_helper.filament_present:
-                                    tension_test_sensor.runout_helper.note_filament_present(tension_sensor_filament_present)
-                                    triggered_sensor = "tension"
-                                    toggle_tension = "rising edge" if tension_sensor_filament_present else "falling edge"
-                                    mmu.log_trace(" -- Generated test: %s" % len(tests))
-                                    tests.append(SyncStateTest(
-                                        compression_test_sensor, tension_test_sensor,
-                                        compression_sensor_filament_present, tension_sensor_filament_present,
-                                        toggle_compression, toggle_tension, triggered_sensor, len(tests)
-                                    ))
-
-                        mmu.log_trace(" -- All %d were generated" % len(tests))
-                        mmu.printer.send_event("mmu:test_gen_finished")
-                        wait_run()
-                        gathered_states = []
-                        tests = []
-
-                    # restore the original sensor state
-                    compression_test_sensor.runout_helper.sensor_enabled = saved_compr
-                    tension_test_sensor.runout_helper.sensor_enabled = saved_tens
-                    mmu.log_info("See mmu.log for a more details")
-
-                else:
-                    if sync_state == 'compression':
-                        if compression_test_sensor is not None:
-                            mmu.log_info("Setting compression sensor to 'detected'")
-                            compression_sensor_filament_present = True
-                        if tension_test_sensor is not None:
-                            mmu.log_info("Setting tension sensor to 'not detected'")
-                            tension_sensor_filament_present = False
-                    elif sync_state == 'tension':
-                        if compression_test_sensor is not None:
-                            mmu.log_info("Setting compression sensor to 'not detected'")
-                            compression_sensor_filament_present = False
-                        if tension_test_sensor is not None:
-                            mmu.log_info("Setting tension sensor to 'detected'")
-                            tension_sensor_filament_present = True
-                    elif sync_state in ['both', 'neutral']:
-                        if compression_test_sensor is not None:
-                            mmu.log_info("Setting compression sensor to 'detected'")
-                            compression_sensor_filament_present = True
-                        if tension_test_sensor is not None:
-                            mmu.log_info("Setting tension sensor to 'detected'")
-                            tension_sensor_filament_present = True
-                    else:
-                        mmu.log_error("Invalid sync state: %s" % sync_state)
-
-                    # Generate a tension or compression event
-                    mmu.log_trace(">>>>>> sync test Testing configuration %s" % (sync_state.upper()))
-                    if compression_test_sensor is not None:
-                        compression_test_sensor.runout_helper.note_filament_present(compression_sensor_filament_present)
-                    if tension_test_sensor is not None:
-                        tension_test_sensor.runout_helper.note_filament_present(tension_sensor_filament_present)
-
-                # Remove event handlers and any phony sensors, on both branches
-                mmu.printer.event_handlers.pop("mmu:sync_feedback_finished", None)
-                mmu.printer.event_handlers.pop("mmu:test_gen_finished", None)
-                remove_test_sensors()
-                return
 
             feedback = gcmd.get_float('SYNC_EVENT', None, minval=-1., maxval=1.)
             if feedback is not None:
@@ -596,7 +226,7 @@ class MmuTestCommand(BaseCommand):
                                     mmu.wrap_gcode_command(mmu.p.post_load_macro, exception=False, wait=True)
                                 mmu._restore_toolhead_position('toolchange')
                     except MmuError as ee:
-                        mmu.handle_mmu_error(str(ee))
+                        mmu.handle_mmu_error(ee)
                 mmu.log_info("Statistics:%s" % mmu.last_statistics)
                 mmu.set_print_state("idle")
 
@@ -922,6 +552,18 @@ class MmuTestCommand(BaseCommand):
                     if actual != pos + move:
                         mmu.log_always("Off target position by: %.4f" % (actual - (pos + move)))
 
+            if gcmd.get_int('RANDOM_SELECT', 0, minval=0, maxval=1):
+                have_run_test = True
+                loop = gcmd.get_int('LOOP', 10, minval=1)
+                try:
+                    mmu._is_running_test = False  # Gate selection needs normal servo movement
+                    for i in range(loop):
+                        gate = random.randint(0, mmu.num_gates - 1)
+                        log("Random selection %d/%d: gate %d" % (i + 1, loop, gate))
+                        mmu.gcode.run_script_from_command("MMU_SELECT GATE=%d" % gate)
+                finally:
+                    mmu._is_running_test = True
+
             if gcmd.get_int('SEL_LOAD_TEST', 0, minval=0, maxval=1):
                 have_run_test = True
                 loop = gcmd.get_int('LOOP', 10, minval=1, maxval=1000)
@@ -1139,7 +781,7 @@ class MmuTestCommand(BaseCommand):
                 have_run_test = True
                 mmu._is_running_test = False  # Else servo won't move
                 with mmu.wrap_sync_gear_to_extruder():
-                    mmu.set_filament_pos_state(fil_pos)
+                    mmu.set_filament_pos_state(fil_pos, source='_MMU_TEST')
 
 
             fil_dir = gcmd.get_int('FILAMENT_DIR', None, minval=-1, maxval=1)
@@ -1252,6 +894,63 @@ class MmuTestCommand(BaseCommand):
 
                 log("NFC_READ: injecting %s tag UID=%s%s" % (kind, uid, " (deep)" if deep else ""))
                 target_unit.nfc_manager._dispatch_lookup(uid, gate=tag_gate, metadata=metadata)
+                return
+
+            td1_read = gcmd.get_int('TD1_READ', None, minval=0, maxval=1)
+            if td1_read is not None:
+                have_run_test = True
+                # Simulate a TD-1 measurement with no scanner or Moonraker attached. An off-path
+                # reading is staged as pending, as a shared NFC read is; GATE names an in-path
+                # scanner, whose reading is written to that gate without a load to arm it
+                gate = gcmd.get_int('GATE', -1, minval=-1, maxval=mmu.num_gates - 1)
+                unit_index = gcmd.get_int('UNIT', -1, minval=-1, maxval=mmu_machine.num_units - 1)
+                if gate >= 0 and unit_index >= 0:
+                    raise gcmd.error("TD1_READ: GATE and UNIT cannot be combined")
+                record = {'td': gcmd.get_float('TD', 2.0, above=0.),
+                          'color': gcmd.get('COLOR', 'ffffff').lstrip('#'),
+                          'scan_time': datetime.now(timezone.utc).isoformat()}
+                try:
+                    valid = measurement(record)
+                except (ValueError, TypeError) as e:
+                    raise gcmd.error("TD1_READ: %s" % e)
+
+                if gate < 0:
+                    units = [mmu_machine.get_mmu_unit_by_index(i) for i in range(mmu_machine.num_units)]
+                    if unit_index >= 0:
+                        candidates = [units[unit_index]]
+                    else:
+                        candidates = [units[mmu.unit_selected or 0]] + units
+                    target_unit = next((u for u in candidates if u.td1_manager.has_shared_td1()), None)
+                    if target_unit is None and unit_index < 0 and mmu.gate_selected >= 0:
+                        gate = mmu.gate_selected
+                    elif target_unit is None:
+                        log("TD1_READ: no off-path TD-1 scanner is configured%s"
+                            % (" on unit %d" % unit_index if unit_index >= 0 else " (name one in the path with GATE=)"))
+                        return
+
+                if gate >= 0:
+                    manager = mmu.mmu_unit(gate).td1_manager
+                    device = manager.device_for(gate)
+                    if device is None:
+                        log("TD1_READ: gate %d has no TD-1 scanner in its filament path" % gate)
+                        return
+                    log("TD1_READ: applying TD=%.2f color=%s from scanner %s to gate %d"
+                        % (valid['td'], valid['color'], device.serial, gate))
+                    device.cache(valid)
+                    manager.apply(gate, valid)
+                    return
+
+                manager = target_unit.td1_manager
+                device = manager.shared_device
+                if not device.enabled:
+                    log("TD1_READ: off-path scanner %s is disabled - nothing staged" % device.serial)
+                    return
+                log("TD1_READ: staging TD=%.2f color=%s from off-path scanner %s (unit %d)"
+                    % (valid['td'], valid['color'], device.serial, target_unit.unit_index))
+                previous = device.scan_time
+                device.cache(valid)
+                manager._staged = None # As filament taken out and presented again, so a repeat stages
+                manager.stage(device, valid, previous)
                 return
 
             nfc_field = gcmd.get_int('NFC_FIELD', None, minval=0, maxval=1)

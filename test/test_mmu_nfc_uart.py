@@ -3,7 +3,7 @@
 # The UART transport is structurally unlike I2C and SPI, and the differences are all
 # invisible from higher up. I2C/SPI are query-then-read with a host-chosen length;
 # UART is a push stream with neither. So the risk sits in three places, and this
-# file is organised around them:
+# file is organized around them:
 #
 #   1. THE FRAMER. Reassembling frames out of a byte stream: leading padding,
 #      garbage resync, partial frames held across ticks, both checksums. Tested as a
@@ -28,6 +28,7 @@
 import logging
 import random
 import unittest
+from unittest import mock
 
 from test.hh.bootstrap import install
 
@@ -138,7 +139,7 @@ class TestHsuFramer(unittest.TestCase):
         f, got = self._one([PN532_UART_ACK])
         self.assertEqual(got[0], FRAME_ACK)
         self.assertEqual(list(got[1]), PN532_ACK,
-                         'the framer must normalise an ACK back to the canonical '
+                         'the framer must normalize an ACK back to the canonical '
                          'preamble-first form the driver compares against')
 
     def test_nack(self):
@@ -149,7 +150,7 @@ class TestHsuFramer(unittest.TestCase):
         """
         A real chip emits 0x00 padding ahead of a frame. Note the discard count is
         padding + 1: the frame's own preamble 0x00 is indistinguishable from padding,
-        so the framer syncs on the two-byte start code and re-synthesises a preamble.
+        so the framer syncs on the two-byte start code and re-synthesizes a preamble.
         """
         f, got = self._one([PN532_HSU_PADDING + PN532_UART_ACK])
         self.assertEqual(list(got[1]), PN532_ACK)
@@ -1073,23 +1074,21 @@ class TestRenderedConfig(unittest.TestCase):
         for name in ('unit0_nfc1', 'unit0_nfc2', 'unit0_nfc3'):
             self.assertEqual(sections[name]['reader_type'], 'rc522', name)
             self.assertIn('cs_pin', sections[name], name)
-            self.assertNotIn('interface', sections[name],
-                             '%s uses its default transport, so the key is noise'
-                             % name)
+            self.assertEqual(sections[name]['interface'], 'spi', name)
 
-    def test_default_transports_emit_no_interface_key(self):
+    def test_default_transports_render_the_chip_default(self):
         """
-        Every chip keeps the transport it has always had, and the rendered config
-        stays byte-identical for those - `interface:` is written only when it differs
-        from the chip default. Guards against churn in everyone else's config.
+        Every chip keeps the transport it has always had. `interface:` is always
+        written, so for these it must be exactly what klippy would have defaulted to.
         """
+        from extras.mmu.unit.nfc import reader_factory
         for profile in ('nfc_single', 'nfc_pn5180', 'nfc_pn532',
                         'nfc_pn532_sw_i2c', 'nfc_per_gate',
                         'nfc_pn5180_per_gate'):
             for name, keys in self.reader_sections(profile).items():
-                self.assertNotIn('interface', keys,
-                                 '%s/%s should not have gained an interface key'
-                                 % (profile, name))
+                self.assertEqual(keys.get('interface'),
+                                 reader_factory.default_interface(keys['reader_type']),
+                                 '%s/%s' % (profile, name))
 
     def test_existing_transports_still_render_their_blocks(self):
         """The other half of the dispatch change: SPI and I2C still work."""
@@ -1099,6 +1098,155 @@ class TestRenderedConfig(unittest.TestCase):
         i2c = list(self.reader_sections('nfc_pn532').values())[0]
         for key in ('i2c_mcu', 'i2c_address', 'i2c_speed', 'i2c_bus'):
             self.assertIn(key, i2c, 'pn532/i2c lost %s' % key)
+
+
+class GainReloadingChip(PN532UartChip):
+    """The PN532 reloads its stored Type A analog profile on each activation."""
+
+    def __init__(self):
+        super().__init__('04851FAF732681')
+        # UM0701-02 Table 19, independently of the driver's constants.
+        self.profile = bytes.fromhex('59 f4 3f 11 4d 85 61 6f 26 62 87')
+        self.register = self.profile[0]
+
+    def on_write(self, port, data):
+        if len(data) >= 8 and data[:3] == b'\x00\x00\xff':
+            command = data[6:-2]
+            if command[:2] == b'\x32\x0a':
+                self.profile = bytes(command[2:])
+            elif command[:3] == b'\x08\x63\x16':
+                self.register = command[3]
+            elif command[0] == 0x4A:
+                self.register = self.profile[0]
+        super().on_write(port, data)
+
+    def _reply_for(self, cmd):
+        if cmd == 0x06:
+            return pn532_frame(0x07, [self.register])
+        if cmd == 0x08:
+            return pn532_frame(0x09)
+        return super()._reply_for(cmd)
+
+
+class TestGainConcurrency(unittest.TestCase):
+
+    def test_gain_query_does_not_consume_inflight_scan(self):
+        # A G-code query can run while a shared-reader poll yields for I/O.
+        for phase in ('_send', '_read_ack', '_recv'):
+            with self.subTest(phase=phase):
+                chip = GainReloadingChip()
+                drv, _, _ = driver(chip=chip)
+                drv.init()
+                original = getattr(drv, phase)
+                queried = []
+
+                def interleave(*args, **kwargs):
+                    if not queried:
+                        queried.append(True)
+                        with self.assertRaisesRegex(RuntimeError, 'transaction is active'):
+                            drv.get_rx_gain()
+                    return original(*args, **kwargs)
+
+                with mock.patch.object(drv, phase, side_effect=interleave):
+                    self.assertEqual(drv.read_tag(), '04851FAF732681')
+                self.assertTrue(queried)
+                self.assertNotIn(0x06, chip.commands)
+                self.assertEqual(drv.get_rx_gain(), (0x59, 38))
+
+    def test_poll_cannot_interrupt_gain_query(self):
+        chip = GainReloadingChip()
+        drv, _, _ = driver(chip=chip)
+        drv.init()
+        original = drv._read_ack
+        commands_before = list(chip.commands)
+
+        def interleave(*args, **kwargs):
+            self.assertIsNone(drv.read_tag())
+            self.assertFalse(drv.probe_start())
+            return original(*args, **kwargs)
+
+        with mock.patch.object(drv, '_read_ack', side_effect=interleave):
+            self.assertEqual(drv.get_rx_gain(), (0x59, 38))
+        self.assertEqual(chip.commands, commands_before + [0x06])
+        self.assertEqual(drv.read_tag(), '04851FAF732681')
+
+    def test_gain_query_is_rejected_during_timeout_drain(self):
+        drv, _, _ = driver(chip=GainReloadingChip())
+        drv.init()
+        sleep = drv._sleep
+        queried = []
+
+        def interleave(seconds):
+            queried.append(True)
+            with self.assertRaisesRegex(RuntimeError, 'transaction is active'):
+                drv.get_rx_gain()
+            sleep(seconds)
+
+        with mock.patch.object(drv, '_sleep', side_effect=interleave):
+            drv._probe_abort()
+        self.assertTrue(queried)
+        self.assertEqual(drv.get_rx_gain(), (0x59, 38))
+
+    def test_failed_exchange_does_not_leave_reader_busy(self):
+        for phase in ('_send', '_read_ack', '_recv'):
+            with self.subTest(phase=phase):
+                drv, _, _ = driver(chip=GainReloadingChip())
+                drv.init()
+                with mock.patch.object(drv, phase, side_effect=RuntimeError('I/O failed')):
+                    with self.assertRaisesRegex(RuntimeError, 'I/O failed'):
+                        drv.get_rx_gain()
+                self.assertEqual(drv.get_rx_gain(), (0x59, 38))
+
+
+class TestUartGainRetention(unittest.TestCase):
+
+    def test_configured_gain_survives_repeated_passive_activation(self):
+        for db, code in ((18, 2), (23, 3), (33, 4), (38, 5), (43, 6), (48, 7)):
+            with self.subTest(db=db):
+                chip = GainReloadingChip()
+                drv, _port, _clock = driver(chip=chip)
+                drv.init()
+                self.assertTrue(drv.set_rx_gain(db))
+                expected = (code << 4) | 0x09
+                self.assertEqual(drv.get_rx_gain()[1], db)
+                for _ in range(3):
+                    self.assertEqual(drv.read_tag(), '04851FAF732681')
+                    self.assertEqual(drv.get_rx_gain(), (expected, db))
+                # No gain or profile writes are added to the poll loop.
+                self.assertEqual(chip.commands.count(0x32), 1)
+                self.assertEqual(chip.commands.count(0x08), 1)
+                self.assertEqual(chip.profile[1:],
+                                 bytes.fromhex('f4 3f 11 4d 85 61 6f 26 62 87'))
+
+    def test_reinitialization_replaces_the_previous_selected_profile(self):
+        chip = GainReloadingChip()
+        drv, _port, _clock = driver(chip=chip)
+        drv.init()
+        self.assertTrue(drv.set_rx_gain(48))
+        drv.read_tag()
+        self.assertEqual(drv.get_rx_gain(), (0x79, 48))
+        drv.init()
+        self.assertTrue(drv.set_rx_gain(23))
+        drv.read_tag()
+        self.assertEqual(drv.get_rx_gain(), (0x39, 23))
+
+    def test_nonblocking_presence_probes_keep_the_selected_gain(self):
+        chip = GainReloadingChip()
+        drv, _port, _clock = driver(chip=chip)
+        drv.init()
+        self.assertTrue(drv.set_rx_gain(23))
+        for _ in range(3):
+            self.assertTrue(drv.probe_start())
+            present = None
+            for _ in range(4):
+                present = drv.probe_poll()
+                if present is not None:
+                    break
+            self.assertTrue(present)
+            self.assertTrue(drv.probe_stop())
+            self.assertEqual(drv.get_rx_gain(), (0x39, 23))
+        self.assertEqual(chip.commands.count(0x32), 1)
+        self.assertEqual(chip.commands.count(0x08), 1)
 
 
 class TestUartReaderBoots(unittest.TestCase):

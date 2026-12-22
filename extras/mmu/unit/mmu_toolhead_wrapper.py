@@ -23,7 +23,7 @@ from typing                import Sequence
 
 # Happy Hare imports
 from ..mmu_constants       import *
-from ..mmu_sensor_utils    import MmuSensorFactory, MmuVirtualEndstopSensor
+from ..mmu_sensor_utils    import MmuSensorFactory, MmuVirtualEndstopSensor, MmuAdcHelper
 from ..mmu_base_parameters import TunableParametersBase, ParamSpec
 
 
@@ -64,6 +64,7 @@ class MmuToolheadWrapper():
         self.mmu_unit = mmu_unit                # This physical MMU unit
         self.mmu_machine = mmu_unit.mmu_machine # Entire Logical combined MMU
         self.name = config.get_name().split()[-1]
+        self.display_name = config.get('display_name', '')
         self.printer = config.get_printer()
 
         self.p = self.PARAMS_CLS(config, self)  # mmu_toolhead has own params
@@ -74,7 +75,7 @@ class MmuToolheadWrapper():
         # Setup 'extruder' & 'toolhead' sensors connected to this toolhead
         # Allows for visibility, enable/disable control & insert/runout on extruder sensor
         register = bool(config.getint('register_toolhead_sensors', 1, minval=0, maxval=1))
-        event_delay = config.get('event_delay', 0.5)
+        event_delay = config.getfloat('event_delay', 0.5, minval=0.)
         self.sensor_factory = sf = MmuSensorFactory(self.printer)
 
         # --------------------------------------------
@@ -132,7 +133,10 @@ class MmuToolheadWrapper():
             self.hall_runout_dia_min = config.getfloat('hall_min_diameter', 1.0)
             self.hall_runout_dia_max = config.getfloat('hall_max_diameter', 2.0) # Unused
 
-            s = MmuHallEndstop(config, target_name, self.hall_pin1, self.hall_pin2,
+            # Entry/toolhead sensors are looked up unit-qualified (e.g. "default:extruder")
+            endstop_name = (f"{self.name}:{target_name}"
+                            if target_name in (SENSOR_EXTRUDER_ENTRY, SENSOR_TOOLHEAD) else target_name)
+            s = MmuHallEndstop(config, endstop_name, self.hall_pin1, self.hall_pin2,
                                self.hall_dia1, self.hall_rawdia1, self.hall_dia2, self.hall_rawdia2,
                                hall_runout_dia=self.hall_runout_dia_min,
                                events=('insert', 'runout'),
@@ -176,6 +180,9 @@ class MmuHallEndstop(MmuVirtualEndstopSensor):
         events=(),
         register=True
     ):
+
+        if raw_dia1 == raw_dia2:
+            raise config.error("Set hall_raw_dia1 and hall_raw_dia2 to distinct calibration readings")
 
         super().__init__(config, name, None,
             event_delay=0.5,
@@ -237,6 +244,18 @@ class MmuHallEndstop(MmuVirtualEndstopSensor):
         logging.info("MMU: Created [mmu_hall_endstop %s]" % name)
 
 
+    def release_margin(self, speed):
+        # The 2/3 diameter filter retains under 10% of the old reading after
+        # six updates. One ADC updates the filter once per report and the
+        # optional second ADC updates it twice per report, so count updates,
+        # not reports. The rest of the lag depends on how far the empty-sensor
+        # reading sits below hall_min_diameter: this is an order-of-magnitude
+        # allowance for the startup warning, not a homing change.
+        updates_per_report = 2 if self.mcu_adc2 is not None else 1
+        reports = (6 + updates_per_report - 1) // updates_per_report
+        return speed * (self.sample_time * self.sample_count + reports * self.report_time)
+
+
     def _calc_diameter(self):
         # Duplicate of Klipper hall_filament_width_sensor logic
         try:
@@ -272,8 +291,8 @@ class MmuHallEndstop(MmuVirtualEndstopSensor):
         self.trigger_handler(read_time, is_present)
 
 
-    def get_status(self, eventtime):
-        status = self.runout_helper.get_status(eventtime)
+    def get_status(self, eventtime=None):
+        status = super().get_status(eventtime)
         status.update({
             "Diameter": self.diameter,
             "Raw": self.lastFilamentWidthReading + self.lastFilamentWidthReading2,

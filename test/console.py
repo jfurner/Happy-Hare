@@ -30,10 +30,15 @@ import collections
 import contextlib
 import logging
 import os
+import random
 import re
 import select
+import shutil
 import sys
+import tempfile
+import textwrap
 import time
+import types
 
 # The fakes log at debug/warning through the root logger and every test file quiets it at
 # import (e.g. test/test_mmu_bootup.py:30). A module that imports test.hh directly does
@@ -44,8 +49,12 @@ if __package__ in (None, ''):                       # allow `python test/console
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from test.hh import session as hh_session           # noqa: E402
+from test.hh import bootstrap                       # noqa: E402
+from test.hh import print_job                       # noqa: E402
+from test.hh.webui_bridge import WebUiBridge        # noqa: E402
+from test.hh.spoolman import library_spools        # noqa: E402
 
-# -- optional readline, mirroring utils/simulator.py -------------------------------
+# -- optional readline, mirroring utils/sync_feedback_sim.py -------------------------
 HAVE_READLINE = False
 try:
     import readline
@@ -68,14 +77,20 @@ try:
 except Exception:                                   # pragma: no cover - Windows
     termios = tty = None
 
-# Where a preloaded filament tip is placed: past the entry switch at -50, which is the
+# Where a preloaded filament tip is placed: past the entry switch, which is the
 # precondition Happy Hare requires before a preload can start (test/README.md section 5).
 TIP_AT_GATE = -40.0
 DEFAULT_TEMP = 220
 DEFAULT_PROFILE = 'ercf_vvd'
+BUILD_VOLUME = ((-2., -2., 0.), (350., 350., 340.)) # Simulated travel of the toolhead
+START_POSITION = (175., 175., 10.)
+PORT_ATTEMPTS = 20                              # Ports tried from the default when it is busy
+SERVE_EXAMPLE = "make console ARGS='--profile boxturtle2_ercf --serve 7131 --serve-host 0.0.0.0'"
+API_PORT = 7125                                 # Local simulator web API and Happy Hare Console
 # Gate availability values accepted by MMU_GATE_MAP. These stay local because importing
 # production `extras` before hh_session installs fake Klipper contaminates module resolution.
 GATE_EMPTY = 0
+SPOOLMAN_OFF, SPOOLMAN_PULL = 'off', 'pull'
 GATE_AVAILABLE = 1
 GATE_AVAILABLE_FROM_BUFFER = 2
 
@@ -107,7 +122,7 @@ def _hex_to_rgb(digits):
 
 
 def _rgb_to_256(r, g, b):
-    """Nearest xterm-256 index: the 6x6x6 cube, or the greyscale ramp when near-grey."""
+    """Nearest xterm-256 index: the 6x6x6 cube, or the grayscale ramp when near-grey."""
     if abs(r - g) < 11 and abs(g - b) < 11:
         if r < 8:
             return 16
@@ -131,7 +146,7 @@ def truecolor_supported():
     return os.environ.get('COLORTERM', '').lower() in ('truecolor', '24bit')
 
 
-# The 16 ANSI colours, in SGR order (30-37 then 90-97). Used for nearest-match in '16'
+# The 16 ANSI colors, in SGR order (30-37 then 90-97). Used for nearest-match in '16'
 # mode; a per-channel threshold collapsed every pastel to white.
 _ANSI16 = ((0, 0, 0), (128, 0, 0), (0, 128, 0), (128, 128, 0),
            (0, 0, 128), (128, 0, 128), (0, 128, 128), (192, 192, 192),
@@ -191,17 +206,20 @@ def _sgr_state(text, cur_fg='', bold=False):
     html_to_ansi(), which maps <span style="color:#..."> and <b> and nothing else.
     """
     for code in _SGR.findall(text):
-        if code in ('0', ''):
-            cur_fg, bold = '', False
-        elif code == '39':
-            cur_fg = ''
-        elif code == '22':
-            bold = False
-        elif code == '1':
-            bold = True
-        elif code.startswith('38;') or (code.isdigit() and (
-                30 <= int(code) <= 37 or 90 <= int(code) <= 97)):
+        if code.startswith('38;'):
             cur_fg = '\033[%sm' % code
+            continue
+        for part in code.split(';'):
+            if part in ('0', ''):
+                cur_fg, bold = '', False
+            elif part == '39':
+                cur_fg = ''
+            elif part == '22':
+                bold = False
+            elif part == '1':
+                bold = True
+            elif part.isdigit() and (30 <= int(part) <= 37 or 90 <= int(part) <= 97):
+                cur_fg = '\033[%sm' % part
     return cur_fg, bold
 
 
@@ -267,17 +285,29 @@ def html_to_ansi(msg, color=True, mode='256'):
     msg = msg.replace(UI_SPACE, ' ')
     if not color:
         return _TAG.sub('', msg)
+    error = msg.startswith('!!')
+    msg = ERROR_MARK.sub('', msg)
     # 39m/22m rather than a blanket 0m *inside* a line, so a colour nested in a bold span
     # (or the reverse) does not reset its partner.
     msg = _SPAN_OPEN.sub(lambda m: fg(*_hex_to_rgb(m.group(1)), mode=mode), msg)
     msg = (msg.replace('</span>', '\033[39m')
               .replace('<b>', '\033[1m')
               .replace('</b>', '\033[22m'))
+    if error:
+        msg = '\033[1;31m' + msg
     return _close_open_attributes(msg) if '\033[' in msg else msg
 
 
 def paint(text, code, enabled=True):
     return '\033[%sm%s%s' % (code, text, RESET) if enabled else text
+
+
+# Klipper marks an error '!! ...'. In color the red says so; without it the mark is all there is.
+ERROR_MARK = re.compile(r'^!!\s*')
+
+
+def error_line(text, color=True):
+    return paint(text, '1;31', color) if color else '!! ' + text
 
 
 # Marks a line as coming from the SIMULATOR rather than from Happy Hare.
@@ -287,7 +317,7 @@ def paint(text, code, enabled=True):
 # the comment marker in every config and G-code file the reader is already looking at, which
 # carries exactly the "not an instruction, just a remark" sense wanted here.
 INFO_PREFIX = '# '
-# Grey rather than SGR 2 (faint) on purpose: _sgr_state() tracks foreground colours and
+# Grey rather than SGR 2 (faint) on purpose: _sgr_state() tracks foreground colors and
 # bold, so a grey line re-opens its colour correctly when the pager wraps it. Faint would be
 # dropped at the wrap and the continuation rows would come back at full brightness.
 INFO_COLOUR = '90'
@@ -305,9 +335,9 @@ TIME_COLOUR = '90'
 # the header is therefore repainted. Halving this does NOT double the reactor's work: _tick
 # advances by the REAL time measured since the last one, not by this constant, so virtual
 # seconds per wall second is invariant and only the per-tick overhead (chiefly repaint)
-# scales. 0.5s because that is what makes an led_effect animation legible - at frame_rate 24
-# a one-second sample showed every 24th frame, which reads as a jump rather than a fade.
-LIVE_INTERVAL = 0.5
+# scales. 0.125s gives eight display updates per second, sampling every third frame of a
+# 24 fps LED effect. This timer is console-only; tests advance the reactor directly.
+LIVE_INTERVAL = 0.125
 # Never advance more than this in one tick. A laptop that slept, or a SIGSTOP, would
 # otherwise come back to a catch-up of hours - which is both slow and, past about seven
 # virtual minutes, over the reactor's iteration cap.
@@ -395,7 +425,7 @@ def readline_backend():
 
     readline.backend only exists on 3.13+, and `make console` picks whichever interpreter it
     finds - klippy-env's or the venv's - so the docstring probe is the working path on older
-    ones, not redundant defence.
+    ones, not redundant defense.
     """
     if not HAVE_READLINE:
         return 'readline'
@@ -488,6 +518,7 @@ class Console:
         self.clock_epoch = None                     # reactor.monotonic() at that moment
         self._ticking = False                       # re-entry guard for the live tick
         self._at_prompt = False                     # ... and the only place a tick may run
+        self._prompt_buffer = ''                    # stale readline content at prompt entry
         self._last_tick = None
         # Every line that reached the terminal, for the pager. Rendered, not raw: this is
         # what was displayed, which is not the same as self.sink (MMU responses only - no
@@ -497,11 +528,18 @@ class Console:
         self.tee = None                             # the ScrollbackTee, while interacting
         self.hh = None
         self.fil = None
+        self.bridge = None                          # the web UI's Moonraker API
+        self._restarting_for_web = False
+        self.bridge_error = None                    # why it did not start, if it was asked to
+        self.bridge_notice = None                   # that it moved off a busy default port
+        self.cutter_telemetry_unsubscribe = None
         self.running = True
         # Commands that raised. Counted separately from hh.errors because an exception out
         # of the dispatcher never reaches respond_raw, so a parse failure would otherwise
         # leave --script exiting 0.
         self.failures = 0
+        self.last_failure = ''
+        self.job = None                             # a /print job, while one is held
 
     # -- lifecycle ------------------------------------------------------------
     def boot(self):
@@ -525,15 +563,47 @@ class Console:
         self.hh.build()
         self.hh.gcode.register_output_handler(self._on_output)
 
-        # Macro bodies are no-ops in the general-purpose harness. Cold pull is deliberately
-        # executable in this interactive simulator: it is a self-contained maintenance
-        # workflow whose temperature checkpoints and extruder moves are useful to exercise.
-        # Keep the exception local so print-start/toolchange macros retain the established
-        # recorded-only behavior relied on by the unit tests.
+        # Execute maintenance and filament-processing macros in the interactive simulator.
+        # The general-purpose unit-test harness keeps its simplified effects.
+        # Keep these opt-ins local to the interactive simulator.
         effects = getattr(self.hh.printer, 'harness_macro_effects', None)
         if effects is None:
             effects = self.hh.printer.harness_macro_effects = {}
+        for section in self.hh.fileconfig.sections():
+            name = section.removeprefix('gcode_macro ').upper()
+            if section.startswith('gcode_macro ') and re.fullmatch(r'T\d+', name):
+                effects[name] = self._run_macro_body
         effects['MMU_COLD_PULL'] = self._run_macro_body
+        # Execute reference purge segments so G1 telemetry and filament transport
+        # reflect real macro commands instead of the harness's time-only effect.
+        effects['_MMU_PURGE'] = self._run_macro_body
+        effects['__MMU_PURGE_SEGMENT'] = self._run_macro_body
+        for name in ('_MMU_CUT_TIP', '_CUT_TIP_MOVE_TO_CUTTER_PIN',
+                     '_CUT_TIP_GANTRY_SERVO_DOWN', '_CUT_TIP_GANTRY_SERVO_UP',
+                     '_WAIT_FOR_TEMP'):
+            effects[name] = self._run_macro_body
+        for name in ('_CUT_TIP_DO_CUT_MOTION', '_MMU_FORM_TIP'):
+            effects[name] = self._run_macro_body
+        # Parking, the moves around a toolchange and Blobifier, so the toolhead's whole path is made
+        for name in ('_MMU_SAVE_POSITION', '_MMU_PARK', '_MMU_RESTORE_POSITION', '_MMU_CLEAR_POSITION',
+                     '_MMU_PRE_UNLOAD', '_MMU_POST_FORM_TIP', '_MMU_PRE_LOAD'):
+            effects[name] = self._run_macro_body
+        for section in self.hh.fileconfig.sections():
+            name = section.removeprefix('gcode_macro ').upper()
+            if section.startswith('gcode_macro ') and 'BLOBIFIER' in name:
+                effects[name] = self._run_macro_body
+        # Blobifier reads the part fan it turns down while it purges
+        if self.hh.printer.lookup_object('fan', None) is None:
+            self.hh.printer.add_object('fan', types.SimpleNamespace(get_status=lambda eventtime=None: {'speed': 0.}))
+        # These bodies are toolhead moves: paced, each takes the time its own speeds give it
+        self.hh.printer.harness_pace_toolhead = True
+        # Heaters take time to get to temperature, and cool when off
+        self.hh.printer.harness_thermal = True
+        self.cut_rng = random.Random((a.seed or 0) + 5)
+        self.cut_fresh = False
+        self.cutter_telemetry_unsubscribe = self.hh.mmu.movement_telemetry.subscribe(self._on_cutter_telemetry)
+        self.hh.printer.harness_filament.encoder_offset = self._encoder_offset
+
 
         if a.trace:
             self.hh.mmu.p.log_level = a.trace
@@ -543,19 +613,36 @@ class Console:
         # Seed calibration INSIDE boot(), before __MMU_BOOTUP runs. Calibrating afterwards
         # (which is what this used to do) left the banner warning "Calibration steps are not
         # complete" about a machine that was calibrated a millisecond later.
-        # gates_loaded_at for the same reason as calibrate: __MMU_BOOTUP prints the gate
-        # table, and _preload_all() runs AFTER boot() returns - so the banner said every gate
-        # was unknown (ERCF) or empty (ViViD, which has per-gate switches) about a machine
-        # that is fully preloaded by the time the prompt appears, and that banner is the last
-        # thing on screen. Only seeded when the preload is actually going to happen.
+        # gates_loaded_at: a printer restarts with its filament where a preload left it and
+        # its gate map persisted, and bootup checks one against the other. Nothing is
+        # preloaded afterwards.
         preloading = not (a.no_preload or a.no_calibrate)
         # home= for the same reason as the other two: bootup renders the selector and filament
         # rows, and homing afterwards left the banner showing 'Selct: XXXX' and '[T?]' about a
         # machine a later MMU_STATUS reported as homed with a gate selected.
         self.hh.boot(calibrate=not a.no_calibrate,
-                     gates_loaded_at=TIP_AT_GATE if preloading else None,
-                     prime=not a.no_prime, seed=a.seed,
+                     gates_loaded_at=bootstrap.AT_PRELOAD_PARK if preloading else None,
+                     gate_status=self._weathered_gate_status if a.seed is not None and not a.no_prime else None,
+                     prime=not a.no_prime, seed=a.seed or 0,
                      pre_bootup=self._home_before_bootup)
+        # A build volume the shipped positions fit in, with the toolhead over the plate
+        toolhead = self.hh.printer.lookup_object('toolhead')
+        toolhead.get_kinematics().set_limits(BUILD_VOLUME[0], BUILD_VOLUME[1])
+        toolhead.set_position(list(START_POSITION) + toolhead.get_position()[3:])
+        self.hh.printer.lookup_object('gcode_move').last_position[:3] = START_POSITION
+        from extras.mmu.mmu_constants import FILAMENT_POS_NAME_MAP
+        from extras.mmu.telemetry.capture import display_color as hex6
+        mmu = self.hh.mmu
+        unit, extruder = mmu.mmu_unit(), mmu.mmu_unit().extruder_wrapper
+        mmu.movement_telemetry.state('filament_pos_snapshot',
+            filament=dict(extruder=extruder.name, retracted_length=extruder.retracted_length,
+                          residual_mm=unit.toolhead_wrapper.p.toolhead_residual_filament,
+                          fragment_mm=extruder.filament_cut_fragment,
+                          retained_color=hex6(extruder.filament_remaining_color),
+                          incoming_color=hex6(mmu.gate_color[mmu.gate_selected] if mmu.gate_selected >= 0 else '')),
+            unit=self.hh.mmu.mmu_unit().name, gate=self.hh.mmu.gate_selected,
+            filament_pos=self.hh.mmu.filament_pos,
+            filament_pos_name=FILAMENT_POS_NAME_MAP.get(self.hh.mmu.filament_pos, 'UNKNOWN'))
         self.startup_output = list(self.sink)        # the welcome, shown by banner()
         self._clear_sink()
 
@@ -570,25 +657,33 @@ class Console:
         # Without this HH auto-heats and reports it through log_error, which lands in the
         # error list and makes a clean session look dirty (bootstrap.py:464).
         self.hh.heat_extruder(a.temp)
-
-        # A PHYSICAL selector needs calibrating and homing before it can select a gate, and an
-        # uncalibrated one refuses with "Selector is not calibrated". No-op on a VirtualSelector
-        # machine, so this costs the older profiles nothing.
-        if preloading:
-            self._preload_all()
-            self._refresh_startup_filament_row()
+        # A command that pauses lets the clock run, as its moves do
+        self.hh.reactor.sys_pause_hook = self._pause_in_command
 
         # A live fake Moonraker + Spoolman, seeded to agree with the primed gate map. Without
         # it every call Happy Hare makes to Moonraker goes into the void, so an NFC read ends
         # in "Automatic assignment of id timed out" 20s later instead of resolving a spool.
+        # A restart from the page boots with the bridge set aside, and is still served
+        served = self._wants_bridge() or self._restarting_for_web
+        if served and not a.no_prime:
+            self._translucent_filaments()
         if not a.no_moonraker:
-            self.hh.attach_moonraker(spools=self.hh.spools_for_gate_map())
+            spools = self.hh.spools_for_gate_map()
+            if served:
+                spools = self._library_spools(spools)
+            self.hh.attach_moonraker(spools=spools)
+            # In-path TD-1 scanners read the filament the model moves past them
+            self.hh.moonraker.td1.lens = self.hh.td1_lens
+            if served:
+                self._assign_library_spools()
+
+        if self._wants_bridge():
+            self._start_bridge(API_PORT if a.serve is None else a.serve, explicit=a.serve is not None)
 
         # LAST, so startup itself stays instant no matter what pacing is asked for - preloading
-        # 13 gates at --pace 1 would otherwise cost minutes of virtual time before the first
-        # prompt. /pace changes it live.
-        if a.pace:
-            self.hh.set_pacing(a.pace, wall=self._wall_pacing())
+        # 13 gates in simulated time would otherwise cost minutes of virtual time before the first
+        # prompt. /realtime changes it live.
+        self._apply_realtime()
 
         # Walk past effect_initialized, the 8s unit-wide flash bootup leaves running - UNLESS
         # the clock is about to run live, in which case let it play out for real instead: that
@@ -607,44 +702,210 @@ class Console:
         self.clock_epoch = self.hh.reactor.monotonic()
         return self
 
+    def _wants_bridge(self):
+        """
+        On by default at a terminal, off for scripts and tests. --serve forces it on and
+        --no-serve off. The terminal condition is not a nicety: the web UI is only served from
+        the idle tick under the prompt, and a test that built a Console would otherwise
+        fight every other one for the port.
+        """
+        a = self.args
+        if a.no_serve:
+            return False
+        if a.serve is not None:
+            return True
+        return not a.script and sys.stdin.isatty() and sys.stdout.isatty()
+
+    def _start_bridge(self, port, explicit=False):
+        """
+        Serve a Moonraker-compatible API so a real Mainsail/Fluidd can connect to this
+        simulator (see test/hh/webui_bridge.py). Happy Hare's pause dialog arrives as
+        '// action:prompt_*' output lines, which reach the UI with the rest of the output.
+
+        A busy default port moves to the next free one; a port named with --serve is left alone.
+        Either way the startup banner says so and the console stays usable.
+        """
+        self.bridge_notice = None
+        for candidate in range(port, port + (1 if explicit else PORT_ATTEMPTS)):
+            try:
+                self.bridge = WebUiBridge(self.hh, self._run_for_bridge, port=candidate, host=self.args.serve_host).start()
+            except OSError as exc:
+                if candidate == port:
+                    self.bridge_error = 'Warning: Web API not started: port %d: %s. Console remains available.' % (port, exc.strerror or exc)
+                continue
+            break
+        if self.bridge is None:
+            return
+        if self.bridge.port != port and port:
+            self.bridge_notice = ('Warning: port %d is in use, so the web API is on port %d. '
+                                  'Choose one with --serve PORT.' % (port, self.bridge.port))
+        self.bridge_error = None
+        self.bridge.restart_profile = self._restart_for_web
+        self.bridge.set_realtime = self._realtime_for_web
+        self.bridge.realtime = lambda: self.args.realtime
+        self.bridge.profile_name = str(self.args.profile)
+        self._install_pace_observer()
+
+    def _realtime_for_web(self, factor):
+        return self._set_realtime(factor)
+
+    def _set_realtime(self, factor):
+        self.args.realtime = min(1., max(0., float(factor)))   # A restart keeps it
+        self._apply_realtime()
+        return self.args.realtime
+
+    def _apply_realtime(self):
+        """
+        A move always takes its full simulated time, unless that is turned off; realtime is the
+        share of it that is also waited for, where somebody is watching.
+        """
+        if self.args.no_sim_time:
+            self.hh.set_pacing(0.)
+            return
+        watched = self._wall_pacing() * self.args.realtime
+        # callbacks: _finish_event_moves() runs them on
+        self.hh.set_pacing(1., wall=watched, slices=None if watched else 1, callbacks=True)
+
+    def _restart_for_web(self, profile):
+        bridge, previous = self.bridge, self.args.profile
+        no_serve = self.args.no_serve
+        bridge.console_support.close()
+        self.bridge = None  # Keep HTTP and browser connections alive across the reboot.
+        self.args.no_serve = True
+        self._restarting_for_web = True
+        self.args.profile = profile
+        try:
+            try:
+                self._meta_reset([], show_banner=False)
+            except Exception:
+                self.args.profile = previous
+                self._meta_reset([], show_banner=False)
+                raise
+        finally:
+            self.args.no_serve = no_serve
+            self._restarting_for_web = False
+            self.bridge = bridge
+            bridge.session = self.hh
+            from test.hh.console_support import ConsoleSupport
+            bridge.console_support = ConsoleSupport(self.hh)
+            bridge.telemetry_stream.reset_capture(self.hh.mmu, bridge.console_support.telemetry_capture)
+            bridge.profile_name = str(self.args.profile)
+            bridge.last_sent.clear()
+            self._install_pace_observer()
+            self.banner()
+
+    def web_api_lines(self):
+        """What to tell the user about the web API: where it is and how to point a UI at it."""
+        if self.bridge is None:
+            return [self.bridge_error] if self.bridge_error else []
+        port = self.bridge.port
+        host = self.bridge.host
+        address = '127.0.0.1' if host == '0.0.0.0' else host
+        return ([self.bridge_notice] if self.bridge_notice else []) + [
+                'Web API (for Mainsail/Fluidd): host %s  port %d  (http://%s:%d)'
+                % (host, port, address, port),
+                'Happy Hare Console: http://%s:%d/sim/console/' % (address, port),
+                '/web for how to connect; --no-serve turns it off.']
+
+    def _meta_web(self, args):
+        lines = self.web_api_lines()
+        if self.bridge is None:
+            print('\n'.join(lines) if lines else 'The web API is off. Start the console without --no-serve.')
+            return
+        port = self.bridge.port
+        for line in lines[:-2]:
+            self.info(line)
+        host = '127.0.0.1' if self.bridge.host == '0.0.0.0' else self.bridge.host
+        if self.bridge.host == '0.0.0.0':
+            self.info('Listening on all IPv4 interfaces. Remote clients use this computer’s LAN IP.')
+        self.info('Mainsail dev server, from a Mainsail checkout:\n'
+                  '  VUE_APP_HOSTNAME=%s VUE_APP_PORT=%d npx vite serve\n'
+                  'A built Mainsail or Fluidd: add a printer at %s:%d in its connection '
+                  'dialog.\n'
+                  'Then /print start, /runout 1 and MMU_CHANGE_TOOL TOOL=1 make a pause '
+                  'dialog appear.' % (host, port, host, port))
+        self.info('Another port or address, when starting:\n  %s' % SERVE_EXAMPLE)
+
+    def _run_for_bridge(self, script):
+        """A script sent from the web UI: shown and run as if typed at the prompt. Returns the first failure."""
+        for line in script.split('\n'):
+            if line.strip():
+                print(self.prompt() + line)
+                failures = self.failures
+                self.run_command(line)
+                if self.failures > failures:
+                    return self.last_failure
+
+    def _service_bridge(self):
+        """Run what the web UI has asked for, from under the prompt."""
+        if self.bridge is None or not (self.bridge.has_pending_requests() or self.bridge.clients):
+            return
+        mark = len(self.sink)
+        if self.bridge.has_pending_requests():
+            self._reprint(self.bridge.service)
+        else:
+            self.bridge.service()                   # just the status push
+        # What an event said as it started, when serving the UI let it fall due
+        if len(self.sink) > max(mark, self._printed):
+            self._reprint(lambda: self._drain(mark))
+
     @staticmethod
     def _run_macro_body(macro, gcmd):
         macro.run_body(gcmd)
 
-    def _preload_all(self):
-        """Gates start empty (TIP_ABSENT), so a bare MMU_LOAD on a fresh session fails."""
-        # The preload walks every gate and would otherwise leave the LAST one selected, which
-        # is the one thing about the machine the bootup banner cannot be made to agree with:
-        # it renders before this runs. Preloading from the pre_bootup seam instead is not a
-        # free swap - today the preload runs after _settle_nfc_init() and after bootup sets
-        # the print state to 'initialized', and moving it ahead of bootup changes that
-        # ordering. So restore the selection bootup reported instead, and the banner's
-        # 'Selct:'/'T' row still describes the machine the first MMU_STATUS sees. Read from
-        # the machine rather than hardcoding gate 0, so a persisted selection is honoured too.
-        selected = self.hh.mmu.gate_selected
-        for gate in range(self.hh.mmu.num_gates):
-            self.hh.place_filament(gate, position=TIP_AT_GATE)
-            self._dispatch('MMU_PRELOAD GATE=%d' % gate)
-            # Settle between gates. Without it the preload does not finish and the gate is
-            # left EMPTY, which then fails every load with "Gate N is empty".
-            self.hh.reactor.advance(0.)
-        if selected >= 0 and self.hh.mmu.gate_selected != selected:
-            self._dispatch('MMU_SELECT GATE=%d' % selected)
-            self.hh.reactor.advance(0.)
-        self._clear_sink()  # setup noise is not console history
+    def _encoder_offset(self, gate):
+        # The encoder sits where the configuration says it is from the gate endstop
+        params = self.hh.mmu.mmu_unit(gate).p
+        if params.gate_homing_endstop in ('mmu_shared_exit', 'mmu_exit'):
+            return params.gate_homing_endstop, params.gate_endstop_to_encoder
+        return None
 
-    def _refresh_startup_filament_row(self):
-        """Make the cached boot banner describe the post-preload simulator state."""
-        current, _plain = self.hh.mmu.logger._color_message(
-            self.hh.mmu.get_filament_position_string())
-        refreshed = []
-        for message in self.startup_output:
-            lines = message.split('\n')
-            lines = [current if line.startswith('[T') else line for line in lines]
-            refreshed.append('\n'.join(lines))
-        self.startup_output = refreshed
+    def _on_cutter_telemetry(self, record):
+        # Only the simulator changes geometry. The real command merely emits an
+        # ordered annotation and never waits for or modifies printer movement.
+        if record['event'] not in ('cut', 'release') or record.get('cutter') != 'toolhead':
+            return
+        blade = record.get('blade_pos')
+        gate = record['gate']
+        if blade is None or gate < 0:
+            return
+        model = self.hh.printer.harness_filament
+        if record['event'] == 'release':
+            # Freed by the blade, the end springs back by some of the tension: friction decides how much
+            if self.cut_fresh:
+                model.spring_back(gate, round(self.cut_rng.uniform(0., model.taut[gate]), 1))
+            self.cut_fresh = False
+            return
+        # Severing changes only the attached endpoint, not encoder/buffer travel.
+        cut_at = model._nozzle_position(gate)-blade
+        if model.tip[gate] > cut_at:
+            model.sever(gate, cut_at)
+            self.cut_fresh = True
+
+    def _weathered_gate_status(self):
+        """
+        The gate map a used machine is found with, persisted before bootup so that Happy Hare
+        corrects it from the sensors as it would on a printer: a spool that has run out has no
+        filament at its gate and reads EMPTY, and one or two gates with filament read UNKNOWN.
+        Gate 0, which bootup selects, is left alone.
+        """
+        from extras.mmu.mmu_constants import GATE_AVAILABLE, GATE_EMPTY, GATE_UNKNOWN
+        mmu = self.hh.mmu
+        rng = random.Random(self.args.seed + 2)
+        status = [GATE_EMPTY if mmu.gate_remaining_weight[gate] == 0 else GATE_AVAILABLE
+                  for gate in range(mmu.num_gates)]
+        stocked = [gate for gate in range(1, mmu.num_gates) if status[gate] == GATE_AVAILABLE]
+        for gate in rng.sample(stocked, min(len(stocked), rng.randint(1, 2))):
+            status[gate] = GATE_UNKNOWN
+        return status
 
     def close(self):
+        if self.cutter_telemetry_unsubscribe is not None:
+            self.cutter_telemetry_unsubscribe()
+            self.cutter_telemetry_unsubscribe = None
+        if self.bridge is not None:
+            self.bridge.close()
+            self.bridge = None
         if self.hh is not None:
             # Not optional: MmuLogger leaks an atexit handler and a QueueListener thread
             # otherwise (test/hh/bootstrap.py:111).
@@ -699,6 +960,10 @@ class Console:
             self.tee.write_capture(text + '\n')
 
     def _on_output(self, msg):
+        if self.bridge is not None:
+            self.bridge.host_output(msg)
+        if msg.startswith('// action:'):
+            return # Host commands for a UI, not console text
         self.sink.append(msg)
         # Stamp NOW, not when it is printed. _drain() runs after the command returns, so
         # stamping there gave every line of an operation the same reading - the clock as it
@@ -799,7 +1064,7 @@ class Console:
         """
         self.hh.gcode.run_script(line)
 
-    def run_command(self, line):
+    def run_command(self, line, warn_unknown=True):
         mark = len(self.sink)
         unhandled_mark = len(self.hh.gcode.unhandled)
         gate_status_before = None
@@ -821,8 +1086,11 @@ class Console:
             # The fake GCodeDispatch calls handlers bare where real Klipper catches
             # gcode.error and responds (gcode.py:220), so without this the first bad
             # parameter would end the session.
-            print(paint('!! %s' % exc, '1;31', self.color))
+            print(error_line('%s' % exc, self.color))
+            if self.bridge is not None:
+                self.bridge.host_output('!! %s' % exc)
             self.failures += 1
+            self.last_failure = str(exc)
         physical_changed = False
         if gate_status_before is not None:
             physical_changed = self._sync_filament_to_gate_map(gate_status_before)
@@ -832,26 +1100,32 @@ class Console:
         # skips its clock assignment, so this also repairs a mid-flight clock.
         try:
             self.hh.reactor.advance(0.)
+            self._finish_event_moves()
         except Exception as exc:                    # noqa: BLE001
-            print(paint('!! reactor: %s' % exc, '1;31', self.color))
+            print(error_line('reactor: %s' % exc, self.color))
+            if self.bridge is not None:
+                self.bridge.host_output('!! reactor: %s' % exc)
+        self._idle_clock(active=True)
         self._settle_moonraker()
         self._drain(mark)                           # anything streaming did not already print
         self.streaming = False
-        self._warn_unhandled(line, unhandled_mark)
-        self._warn_silent_macro(line, mark)
+        if warn_unknown:
+            self._warn_unhandled(line, unhandled_mark)
 
     def _sync_filament_to_gate_map(self, before):
         """Make explicit MMU_GATE_MAP availability changes physical in the simulator."""
         after = self.hh.mmu.gate_maps.gate_status
         changed = False
+        available = (GATE_AVAILABLE, GATE_AVAILABLE_FROM_BUFFER)
         with self.hh.quiet_sensors():
             for gate, (old, new) in enumerate(zip(before, after)):
-                if old == new:
+                # Filament that was already there stays where Happy Hare left it
+                if old == new or (old in available and new in available):
                     continue
                 changed = True
                 if new == GATE_EMPTY:
                     self.fil.remove(gate)
-                elif new in (GATE_AVAILABLE, GATE_AVAILABLE_FROM_BUFFER):
+                elif new in available:
                     # An available gate has filament running back towards its source and
                     # parked through the entry switch, ready for the MMU to pick up.
                     self.fil.refill(gate, sync=False)
@@ -899,6 +1173,54 @@ class Console:
         del self.sink_stamp[mark:]
         self._printed = min(self._printed, mark)
 
+    def _translucent_filaments(self):
+        """
+        About a fifth of the primed filament is translucent, and at least one: its colour is
+        given an alpha, through the same setter that primed it.
+        """
+        rng = random.Random((self.args.seed or 0) + 4)
+        gates = sorted(self.hh.primed)
+        for gate in rng.sample(gates, min(len(gates), max(1, round(len(gates) * 0.2)))):
+            attrs = self.hh.primed[gate]
+            attrs['color'] += '%02X' % rng.randrange(0x50, 0xB1)
+            self.hh.mmu.gate_maps.set_gate_filament_from_tag(gate, **attrs)
+            self.hh.mmu.p.default_gate_color[gate] = attrs['color'].lower()
+
+    def _library_spools(self, gate_spools):
+        """
+        A web page can browse Spoolman through the bridge, so give it a library worth browsing:
+        the gates' spools scattered among a hundred. Where the printer does not use Spoolman, one or
+        two filaments in the MMU are left out of it, as a spool nobody registered would be.
+        """
+        rng = random.Random((self.args.seed or 0) + 3)
+        filled = [spool['gate'] for spool in gate_spools if self.hh.mmu.gate_status[spool['gate']] != GATE_EMPTY]
+        unregistered = set()
+        if self.hh.mmu.p.spoolman_support == SPOOLMAN_OFF:
+            unregistered = set(rng.sample(filled, min(len(filled), 2 if len(filled) >= 8 else 1)))
+        self._library_gates = [spool for spool in gate_spools
+                               if spool['gate'] in filled and spool['gate'] not in unregistered]
+        return library_spools(rng, [spool for spool in gate_spools if spool['gate'] not in unregistered])
+
+    def _assign_library_spools(self):
+        """Each gate's filament is the spool Spoolman has for it."""
+        db = self.hh.moonraker.db
+        # In pull mode the gate map is Spoolman's to set
+        command = 'MMU_SPOOLMAN' if self.hh.mmu.p.spoolman_support == SPOOLMAN_PULL else 'MMU_GATE_MAP'
+        for spool in self._library_gates:
+            sid = db.find_spool_by_uid(spool['uid'])
+            if sid is not None:
+                self.hh.run_gcode('%s GATE=%d SPOOLID=%d QUIET=1' % (command, spool['gate'], sid))
+                self._settle_moonraker()
+        self._settle_moonraker()
+        # With no Spoolman to give the weights, a new spool id leaves them unknown: the primed ones stand
+        mmu = self.hh.mmu
+        if mmu.p.spoolman_support == SPOOLMAN_OFF:
+            for spool in self._library_gates:
+                gate = spool['gate']
+                mmu.gate_maps.gate_initial_weight[gate] = mmu.p.default_gate_initial_weight[gate]
+                mmu.gate_maps.gate_remaining_weight[gate] = mmu.p.default_gate_remaining_weight[gate]
+            mmu.gate_maps.persist_gate_map()
+
     def _settle_moonraker(self):
         """
         Run the Klipper <-> Moonraker contract to quiescence after a command.
@@ -917,22 +1239,7 @@ class Console:
         try:
             link.settle()
         except Exception as exc:                    # noqa: BLE001
-            print(paint('!! moonraker: %s' % exc, '1;31', self.color))
-
-    def _warn_silent_macro(self, line, mark):
-        """
-        With the explicit MMU_COLD_PULL exception installed in boot(), the fake gcode_macro
-        otherwise records a macro call but never renders or runs its BODY (pinned by
-        test_mmu_toolchange.py). So T1, print start/end and the park/cut/purge sequences are
-        REGISTERED - they do not show up as unknown commands - and simply do nothing. Silence
-        is the whole symptom, so key off "produced no output at all".
-        """
-        if len(self.sink) > mark:
-            return
-        word = line.strip().split(None, 1)[0].upper() if line.strip() else ''
-        if re.fullmatch(r'T\d+', word):
-            print(paint('   (%s is a macro, and the harness does not run macro bodies - '
-                        'use MMU_CHANGE_TOOL TOOL=%s)' % (word, word[1:]), '33', self.color))
+            print(error_line('moonraker: %s' % exc, self.color))
 
     def _warn_unhandled(self, line, mark):
         """
@@ -945,9 +1252,10 @@ class Console:
         for raw in self.hh.gcode.unhandled[mark:]:
             if raw.split(None, 1)[0].upper() == typed:
                 print(paint("?? no such command %r" % typed, '33', self.color))
+                if self.bridge is not None:
+                    self.bridge.host_output('Unknown command:"%s"' % typed)
                 if re.fullmatch(r'T\d+', typed):
-                    print('   (the fake gcode_macro records macros but does not run '
-                          'their bodies - use MMU_CHANGE_TOOL TOOL=%s)' % typed[1:])
+                    print('   (no %s macro is configured for this profile)' % typed)
                 return
 
     ##################
@@ -1006,13 +1314,17 @@ class Console:
         if bowden >= 0:
             extra.append('bowden=%d%%' % bowden)
         extra.append('t=%+.2fs' % (self.hh.reactor.monotonic() - 1000.))
+        extruder = self.hh.printer.lookup_object('extruder', None)
+        if extruder is not None:
+            temp, target = extruder.get_heater().get_temp()
+            extra.append('nozzle=%.0f/%.0fC' % (temp, target))
         extra.extend(self._current_cells(gate))
         # Only when pacing is ON. 0 is the default and means "moves are instant", which is
         # the absence of a mode rather than a mode - and a permanent 'realtime=0%' would just
         # be a row of noise on every prompt. Shown next to the clock because that is the
         # field it explains: with this present, t= moves during an operation.
         if self.hh.pacing:
-            extra.append('realtime=%g%%' % (self.hh.pacing * 100.))
+            extra.append('realtime=%s' % self._realtime_speed())
         out.append('  ' + '  '.join(extra))
         if mmu.is_mmu_paused():
             # Read the reason from status, not psm.reason_for_pause, which persists after
@@ -1102,11 +1414,13 @@ class Console:
     }
 
     def _landmarks(self):
-        """[(position, label)] in path order, one entry per distinct position."""
+        """[(landmark, label)] in path order, one entry per distinct position."""
         by_pos = {}
-        for name, pos in self.fil.layout.items():
-            by_pos.setdefault(pos, []).append(self._LANDMARK_LABEL.get(name, name))
-        return [(pos, '/'.join(sorted(by_pos[pos]))) for pos in sorted(by_pos)]
+        for name in self.fil.layout:
+            by_pos.setdefault(self.fil.landmark(name), []).append(name)
+        return [(by_pos[pos][0],
+                 '/'.join(sorted(self._LANDMARK_LABEL.get(name, name) for name in by_pos[pos])))
+                for pos in sorted(by_pos)]
 
     def _hdr_filament(self, st):
         """Per-gate tip position on the modelled path - what a real printer cannot show."""
@@ -1133,8 +1447,8 @@ class Console:
                                                  paint('(empty)', '90', self.color)))
                 continue
             cells = []
-            for (pos, _), w in zip(marks, widths):
-                covered = tail <= pos <= tip        # filament occupies [tail, tip]
+            for (name, _), w in zip(marks, widths):
+                covered = tail <= self.fil.landmark(name, gate) <= tip  # filament occupies [tail, tip]
                 cells.append(paint('##'.center(w), '1;32', self.color) if covered
                              else '..'.center(w))
             out.append('  %sgate %-3d %s  %+8.1f' % (flag, gate, ' '.join(cells), tip))
@@ -1183,11 +1497,20 @@ class Console:
             if gate < len(spools) and spools[gate] not in (None, -1):
                 bits.append('#%s' % spools[gate])
             cells.append('%d:%s' % (gate, '/'.join(bits)))
-        return ['  ' + '  '.join(cells)]
+        # Wrapped to the terminal: a row wider than the screen spills onto the next header row
+        import shutil
+        width = max(40, shutil.get_terminal_size((100, 24)).columns)
+        lines, cur = [], ''
+        for cell in cells:
+            if cur and len(cur) + 2 + len(cell) > width:
+                lines.append(cur)
+                cur = ''
+            cur = (cur + '  ' if cur else '  ') + cell
+        return lines + [cur]
 
     # A lit LED is a SOLID BLOCK, not '##'. The old glyph was painted in the LED's own
     # colour, which made a white or grey LED - mmu_breathing_white_fast (0.2,0.2,0.2) on
-    # 'selecting', mmu_sparkle on 'complete', white_light (1,1,1) for an uncoloured gate
+    # 'selecting', mmu_sparkle on 'complete', white_light (1,1,1) for an uncolored gate
     # under filament_color - indistinguishable from ordinary text, because the terminal's
     # default foreground IS white/grey. A block in that same colour still reads as a block.
     # Foreground only: _sgr_state() tracks fg and bold, so a background colour would not
@@ -1344,48 +1667,118 @@ class Console:
         if self.scrollback:
             LogPager(self).paint_tail()
 
+    def resize_redraw(self):
+        """
+        Repaint everything after the terminal changed size, and say whether that was possible.
+
+        A terminal moves or rewraps what it is already showing when its size changes, so the
+        old status band ends up somewhere in the log area. Repainting only the band leaves it there.
+        """
+        if not sys.stdout.isatty():
+            return False
+        self.redraw()
+        if self._at_prompt:
+            out = raw_stdout()
+            out.write(self.prompt() + self._line_buffer())
+            out.flush()
+        return True
+
 
 
     #########################
     ##### Meta-commands #####
     #########################
 
+    # (group, ((usage, summary, detail or None), ...)). /help prints the summaries;
+    # /help NAME adds the detail. Usage errors quote the same usage - see _usage()
     META_HELP = (
-        ('/advance N', 'advance virtual time N seconds (alias /wait)'),
-        ('/live [on|off]', 'let the clock run while you sit at the prompt; off is the '
-                           'reproducible mode (no argument toggles)'),
-        ('/vars [mmu|machine|file]',
-         'get_status() of the mmu and mmu_machine objects, or the saved mmu_vars.cfg'),
-        ('/s [N], /scroll [N]', 'scroll back through the log, opening N rows up. '
-                                'Arrows or j/k a line, b/f a page, g/G the ends, esc to exit'),
-        ('/redraw', 'repaint the whole screen, log and all - the display is corrupted'),
-        ('/clear', 'as /redraw, but empty the log rather than repaint it'),
-        ('/sensors', 'sensor table (also: MMU_SENSORS)'),
-        ('/sensor NAME on|off|enable|disable',
-         'on/off drives the switch; enable/disable makes HH ignore it entirely'),
-        ('/place GATE [POS]', 'put a filament tip at POS mm (default %g)' % TIP_AT_GATE),
-        ('/insert GATE [POS]', 'place filament and fire its entry-sensor callback'),
-        ('/remove GATE', 'remove that gate\'s filament and clear its path sensors'),
-        ('/preload GATE', 'place then MMU_PRELOAD that gate'),
-        ('/exhaust GATE', 'give the filament a finite tail - this is what a runout IS'),
-        ('/filament', 'per-gate tip/tail description'),
-        ('/selector [POS|gate N|home|end] [UNIT=n]',
-         'where the selector carriage physically is - set it as you would by hand'),
-        ('/heat [TEMP]', 'set the extruder temperature'),
-        ('/pace [FACTOR]', 'how much of each move\'s real duration to spend: 0=instant '
-                           '(default), 0.5=twice as fast as real, 1=real time '
-                           '(alias /realtime)'),
-        ('/timestamp [on|off]', 'stamp MMU output with the virtual clock (no argument '
-                                'toggles)'),
-        ('/trace 0-4', "Happy Hare's own log_level, 4 = full narration"),
-        ('/tag UID [GATE]', 'attach an NFC tag (needs --virtual-nfc)'),
-        ('/header [GROUPS]', 'set header groups: %s, or "all"/"off"' % ','.join(GROUPS)),
-        ('/log [N]', 'path to mmu.log and its last N lines (default 20)'),
-        ('/errors', 'every !! message this session'),
-        ('/reset', 'rebuild the simulator in this profile\'s startup state'),
-        ('/help', 'this list'),
-        ('/quit', 'exit (also Ctrl-D)'),
+        ('Filament', (
+            ('/insert GATE', 'push a filament into the gate, as a user would',
+             'The entry sensor fires, so Happy Hare preloads the gate if it is set to. With '
+             'the clock stopped, /advance 1 first if it follows a /remove or /runout: the '
+             'sensor ignores a second event inside its debounce delay.'),
+            ('/remove GATE', 'pull the filament out of the gate', None),
+            ('/runout GATE', 'the spool runs out: the filament ends just past the gate sensor',
+             None),
+            ('/place GATE POS|out', 'move the filament tip without Happy Hare noticing',
+             'POS is mm along the filament path (%g is just inside the gate); "out" takes '
+             'the filament away. No sensor callback fires, so this sets up a state Happy '
+             'Hare does not know about.' % TIP_AT_GATE),
+            ('/filament', 'where each gate\'s filament tip and tail are', None),
+        )),
+        ('Spool identification', (
+            ('/tag [UID [GATE|UNIT]]', 'present an NFC tag to a gate\'s or a unit\'s reader',
+             'A GATE puts the tag on that gate\'s filament; a UNIT holds it on that unit\'s '
+             'shared reader ("off" takes it away again). No argument lists the readers and '
+             'the UIDs the simulated Spoolman knows - e.g. "/tag BADCAFE005 unit0" resolves '
+             'to a real spool.'),
+            ('/td1 [TD [COLOR]] [WHERE]', 'present filament to a TD-1 scanner',
+             'Presents filament measuring TD, or give off|unplug|plug|fail instead. WHERE is '
+             'a gate or USB serial; bare /td1 reports every scanner. An in-path scanner '
+             'reads the filament loaded past it unasked; presenting overrides that until '
+             '"off".'),
+        )),
+        ('Hardware', (
+            ('/sensor NAME on|off|auto|enable|disable', 'hold a switch on or off, or make Happy Hare ignore it',
+             'on/off drives the switch; enable/disable makes Happy Hare treat the sensor as '
+             'not fitted.'),
+            ('/selector [POS|gate N|home|end] [UNIT=n]',
+             'show or move the selector carriage by hand', None),
+            ('/buffer [NAME] [KEY=value ...]', 'show or change a sync-feedback buffer',
+             'RANGE=mm MAXRANGE=mm SPRING=none|tension|neutral|compression. NAME is the '
+             'object name and may be omitted if there is only one.'),
+            ('/encoder [NAME] [KEY=value ...]', 'show or change an encoder\'s settings',
+             'RESOLUTION=mm DESIRED_HEADROOM=mm DETECTION_LENGTH=mm ... - /encoder NAME lists '
+             'them all. NAME may be omitted if there is only one.'),
+        )),
+        ('Printing', (
+            ('/print start|end', 'act as a print in progress, so an error pauses it', None),
+            ('/print job [FILE]', 'play a G-code print job: the built-in one, or FILE',
+             'A pause holds the job until /print resume or /print cancel.'),
+            ('/print resume|cancel', 'continue or abandon a held job', None),
+        )),
+        ('Clock', (
+            ('/advance [N]', 'move the virtual clock on N seconds (default 1)', None),
+            ('/live [on|off]', 'run the clock while you sit at the prompt',
+             'Off is the reproducible mode. No argument toggles.'),
+            ('/realtime [FACTOR]', 'how fast moves are shown: the share of their time waited for',
+             '0 is instant, 0.1 ten times faster than real, 1 real time (the default). '
+             'Simulated time is unaffected.'),
+            ('/timestamp [on|off]', 'stamp output with the virtual clock',
+             'No argument toggles.'),
+        )),
+        ('Inspect', (
+            ('/vars [mmu|machine|file]', 'status of the mmu objects, or the saved mmu_vars.cfg',
+             None),
+            ('/log [N]', 'path to mmu.log and its last N lines (default 20)', None),
+            ('/errors', 'every error message this session', None),
+            ('/web', 'where the web API is and how to connect Mainsail or Fluidd', None),
+        )),
+        ('Screen and session', (
+            ('/header [GROUPS]', 'choose the header groups, or all / off',
+             'Groups: %s.' % ', '.join(GROUPS)),
+            ('/scroll [N]', 'scroll back through the log',
+             'Opens N rows up. Arrows or j/k move a line, b/f a page, g/G to the ends, esc '
+             'exits.'),
+            ('/redraw', 'repaint the screen if the display is corrupted', None),
+            ('/clear', 'repaint the screen and empty the log', None),
+            ('/reset', 'restart the simulator in this profile\'s startup state', None),
+            ('/help [NAME]', 'this list, or one command in full', None),
+            ('/quit', 'exit (also Ctrl-D)', None),
+        )),
     )
+
+    META_ALIASES = {'s': 'scroll', 'h': 'help', 'q': 'quit', 'pace': 'realtime'}
+    HELP_COLUMN = 36                                # /help summaries start here when narrow
+
+    @classmethod
+    def _help_entries(cls, name=None):
+        """Every (usage, summary, detail), or only those of the command called name."""
+        return [entry for _, entries in cls.META_HELP for entry in entries
+                if name is None or entry[0].split()[0] == '/' + name]
+
+    def _usage(self, name):
+        return ValueError('usage: ' + ', or '.join(e[0] for e in self._help_entries(name)))
 
     def meta(self, line):
         self.meta_line = line                       # /scroll needs its arguments unsplit
@@ -1393,33 +1786,64 @@ class Console:
         if not parts:
             return
         name, rest = parts[0].lower(), parts[1:]
+        name = self.META_ALIASES.get(name, name)
         fn = getattr(self, '_meta_' + name, None)
-        if fn is None:
-            alias = {'wait': '_meta_advance', 'q': '_meta_quit', 'h': '_meta_help',
-                     's': '_meta_scroll', 'realtime': '_meta_pace'}.get(name)
-            fn = getattr(self, alias) if alias else None
         if fn is None:
             print(paint('?? unknown meta-command /%s (try /help)' % name, '33', self.color))
             return
         try:
             fn(rest)
+            mark = len(self.sink)
+            self._finish_event_moves()
+            self._drain(mark)
         except Exception as exc:                    # noqa: BLE001
-            print(paint('!! /%s: %s' % (name, exc), '1;31', self.color))
+            print(error_line('/%s: %s' % (name, exc), self.color))
+
+    def _help_usage(self, usage):
+        """The usage as /help shows it, with any alias after it."""
+        command = usage.split()[0][1:]
+        aliases = sorted(a for a, target in self.META_ALIASES.items() if target == command)
+        if aliases and usage == self._help_entries(command)[0][0]:
+            usage += '  (%s)' % ', '.join('/' + a for a in aliases)
+        return usage
 
     def _meta_help(self, args):
-        print('Meta-commands:')
-        for name, desc in self.META_HELP:
-            print('  %-22s %s' % (name, desc))
-        # The one part of the header that is not self-describing: a coloured block is not
-        # obviously "one LED" until someone says so, and the gate grouping is invisible on a
-        # one-LED-per-gate machine.
-        print("\nIn the 'leds' header group, one block is one physical LED painted in its "
-              'own\ncolour - %s lit, %s lit but too dim to see honestly (shown brighter), '
-              '%s off -\nwith a gate\'s LEDs run together and a space between gates. [...] '
-              "is the\nsegment's current effect."
-              % (self.LED_ON, self.LED_DIM, self.LED_OFF))
-        print('\nEverything else is sent to the MMU as G-code. MMU_HELP lists Happy Hare\'s\n'
-              'commands, and any of them accepts HELP=1 for its own parameters.')
+        width = shutil.get_terminal_size((100, 24)).columns
+        if args:
+            name = args[0].lstrip('/').lower()
+            name = self.META_ALIASES.get(name, name)
+            entries = self._help_entries(name)
+            if not entries:
+                raise ValueError('no meta-command /%s' % name)
+            for usage, summary, detail in entries:
+                print(paint('  ' + self._help_usage(usage), '1', self.color))
+                for text in (summary[0].upper() + summary[1:] + '.', detail):
+                    if text:
+                        print(textwrap.fill(text, max(width, 40), initial_indent='    ',
+                                            subsequent_indent='    '))
+            return
+        # One aligned column where every summary fits beside the longest usage; on a
+        # narrower terminal the few long usages take a line of their own instead
+        entries = self._help_entries()
+        column = 2 + max(len(self._help_usage(e[0])) for e in entries) + 2
+        if column + max(len(e[1]) for e in entries) > width:
+            column = min(column, self.HELP_COLUMN)
+        for group, entries in self.META_HELP:
+            print(paint(group, '1', self.color))
+            for usage, summary, _ in entries:
+                usage = self._help_usage(usage)
+                lines = textwrap.wrap(summary, max(width - column, 20))
+                if len(usage) > column - 4:
+                    print('  ' + usage)
+                    lines.insert(0, '')
+                else:
+                    print('  %-*s%s' % (column - 2, usage, lines[0]))
+                for more in lines[1:]:
+                    print(' ' * column + more)
+        print('\n/help NAME shows one command in full.\n'
+              'Everything else is sent to the MMU as G-code. MMU_HELP lists Happy Hare\'s\n'
+              'commands, and any of them accepts HELP=1 for its own parameters. M109 S240 heats\n'
+              'the extruder; MMU_TEST_CONFIG log_level=N sets the console log level.')
 
     def _meta_quit(self, args):
         self.running = False
@@ -1438,11 +1862,67 @@ class Console:
         while left > 0:
             step = min(ADVANCE_SLICE, left)
             self.hh.reactor.advance(step)
+            # Moonraker answers continuously on a real printer. Without this the live
+            # clock advances Klipper alone and every lookup the NFC poll dispatches
+            # banks up, to be delivered in one burst by the next command
+            self._settle_moonraker()
             left -= step
+
+    def _event_moves_parked(self):
+        parked = getattr(self.hh.printer, 'harness_pace_parked', 0)
+        return type(parked) is int and parked > 0
+
+    def _finish_event_moves(self):
+        """
+        Run the clock on until what a sensor event started has made its moves: a preload begins
+        in a reactor callback, where each move waits for its time and nothing else advances it.
+        Watched, it is shown at the realtime speed.
+        """
+        printer = self.hh.printer
+        watched = self.hh.pacing_wall
+        step = printer.lookup_object('motion_queuing').PACE_TICK if watched else 1.
+        observer = getattr(printer, 'harness_pace_observer', None)
+        deadline = time.monotonic()
+        while self._event_moves_parked():
+            self.hh.reactor.advance(step)
+            self._settle_moonraker()
+            if watched:
+                if observer is not None:
+                    observer()
+                deadline += step * watched
+                time.sleep(max(0., deadline - time.monotonic()))
+
+    def _pause_in_command(self, duration):
+        for _ in self.hh.printer.lookup_object('motion_queuing').pace_move(duration, 0.):
+            pass
+
+    def _idle_clock(self, active=False):
+        """
+        Klipper's idle timeout, which the fake leaves to its caller: a command leaves the
+        printer Ready with the timeout counting from then (moves take no time when unpaced, so
+        every command counts), and the timeout expiring turns the extruder heater off and
+        leaves it Idle. A job drives the state itself while it plays.
+        """
+        idle = self.hh.printer.lookup_object('idle_timeout', None)
+        if idle is None or idle.state == 'Printing':
+            return
+        now = self.hh.reactor.monotonic()
+        if active:
+            toolhead = self.hh.printer.lookup_object('toolhead')
+            toolhead.last_move_time = toolhead.get_last_move_time()
+            if idle.state == 'Ready':
+                idle.timeout_timer.waketime = now + idle.idle_timeout
+            else:
+                idle.set_state('Ready')
+        elif idle.state == 'Ready' and now >= idle.timeout_timer.waketime:
+            self._dispatch('M104 S0')
+            idle.set_state('Idle')
+            self.hh.reactor.advance(0.)
 
     def _meta_advance(self, args):
         mark = len(self.sink)
         self.advance(float(args[0]) if args else 1.0)
+        self._idle_clock()
         self._drain(mark)
 
     def _meta_clear(self, args):
@@ -1452,20 +1932,25 @@ class Console:
             self.scrollback.clear()
         self.clear_log()
 
-    def _meta_reset(self, args):
+    def _meta_reset(self, args, show_banner=True):
         """Discard all simulated machine state and boot the selected profile afresh."""
         if args:
-            raise ValueError('usage: /reset')
+            raise self._usage('reset')
         self.close()
         self.fil = None
         self.startup_output = []
         self.clock_epoch = None
         self.failures = 0
+        self.job = None                             # a /print job, while one is held
         self._clear_sink()
         if self.scrollback is not None:
             self.scrollback.clear()
         self.boot()
-        self.info('simulator reset to %s startup state' % self.args.profile)
+        self.clear_log()
+        if hasattr(self, '_words'):
+            del self._words
+        if show_banner:
+            self.banner()
 
     def _meta_redraw(self, args):
         """Repaint everything, log included. /clear is the same thing minus the history."""
@@ -1560,7 +2045,7 @@ class Console:
         """
         want = args[0].lower() if args else None
         if want not in (None, 'mmu', 'machine', 'file'):
-            raise ValueError("usage: /vars [mmu|machine|file]")
+            raise self._usage('vars')
         if want == 'file':
             return self._dump_mmu_vars()
         if want in (None, 'mmu'):
@@ -1649,22 +2134,19 @@ class Console:
         axis.place(target)
         print('    %s' % axis.describe())
 
-    def _meta_sensors(self, args):
-        self.run_command('MMU_SENSORS')
-
-    _SENSOR_ACTIONS = ('on', 'off', 'enable', 'disable')
+    _SENSOR_ACTIONS = ('on', 'off', 'auto', 'enable', 'disable')
 
     def _meta_sensor(self, args):
         """
-        on/off drives the switch through its real button callback. enable/disable flips
+        on/off drives the switch through its real button callback and holds it there, as a stuck
+        switch would be, until 'auto' lets it follow the filament again. enable/disable flips
         runout_helper.sensor_enabled, which is exactly what Happy Hare's own ENABLE= does
         (extras/mmu/mmu_sensor_utils.py:267): a disabled sensor reports None instead of
         True/False and HH stops acting on it - the closest thing to "not fitted".
         """
-        if not args:
-            raise ValueError('usage: /sensor NAME on|off|enable|disable')
-        name = args[0]
-        action = args[1].lower() if len(args) > 1 else 'on'
+        if len(args) != 2:
+            raise self._usage('sensor')
+        name, action = args[0], args[1].lower()
         action = {'1': 'on', 'true': 'on', '0': 'off', 'false': 'off'}.get(action, action)
         if action not in self._SENSOR_ACTIONS:
             raise ValueError('unknown action %r; use %s'
@@ -1672,87 +2154,449 @@ class Console:
         handle = self.hh.sensor(name)       # raises helpfully if unknown or ambiguous
         mark = len(self.sink)
         if action in ('on', 'off'):
+            self.fil.force(handle.name, action == 'on')
             handle.set(action == 'on')
+        elif action == 'auto':
+            self.fil.release(handle.name)
+            self.hh.reactor.advance(0.)
         else:
             handle.sensor.runout_helper.sensor_enabled = (action == 'enable')
             self.hh.reactor.advance(0.)
             print('  %s %sd' % (handle.name, action))
         self._drain(mark)
 
-    def _meta_place(self, args):
-        gate = int(args[0])
-        pos = float(args[1]) if len(args) > 1 else TIP_AT_GATE
-        self.fil.refill(gate, sync=False)
-        self.hh.place_filament(gate, position=pos)
+    # Buffers and encoders are simulator objects whose settings are not MMU_TEST_CONFIG parameters,
+    # so they are edited here. Each edit emits one event so a Happy Hare Console refresh shows it at once.
 
-    def _meta_insert(self, args):
-        if not 1 <= len(args) <= 2:
-            raise ValueError('usage: /insert GATE [POS]')
-        gate = int(args[0])
+    def _object_arguments(self, kind, args, settings):
+        """Resolve `[NAME] KEY=value ...` to (object, units sharing it, {key: text})."""
+        found = {}
+        for unit in self.hh.mmu.mmu_machine.units:
+            obj = getattr(unit, kind)
+            if obj is not None:
+                found.setdefault(obj.name, (obj, []))[1].append(unit)
+        if not found:
+            raise ValueError('this machine has no %s' % kind)
+        name, values = None, {}
+        for arg in args:
+            if '=' in arg:
+                key, text = arg.split('=', 1)
+                if key.lower() not in settings:
+                    raise ValueError('unknown %s setting %r; use %s' % (kind, key, ', '.join(s.upper() for s in settings)))
+                values[key.lower()] = text
+            elif name is None:
+                name = arg
+            else:
+                raise ValueError('expected one %s name' % kind)
+        if name is None and len(found) == 1:
+            name = next(iter(found))
+        if name not in found:
+            raise ValueError('which %s? %s' % (kind, ', '.join(found)))
+        return found[name][0], found[name][1], values
+
+    def _settings_changed(self, kind, obj):
+        self.hh.mmu.movement_telemetry.state('sim_settings_changed', kind=kind, object=obj.name)
+
+
+    def _meta_buffer(self, args):
+        from extras.mmu.unit.mmu_buffer import SPRING_STATES
+        buffer, units, values = self._object_arguments('buffer', args, ('range', 'maxrange', 'spring'))
+        if values:
+            import math
+            maximum = float(values.get('maxrange', buffer.buffer_maxrange))
+            sensor_range = float(values.get('range', buffer.buffer_range))
+            spring = values.get('spring', buffer.buffer_spring_state)
+            if not all(math.isfinite(v) for v in (maximum, sensor_range)) or not 0 < sensor_range <= maximum:
+                raise ValueError('use 0 < RANGE <= MAXRANGE')
+            if spring not in SPRING_STATES:
+                raise ValueError('SPRING is one of %s' % ', '.join(SPRING_STATES))
+            if (maximum, sensor_range, spring) != (buffer.buffer_maxrange, buffer.buffer_range, buffer.buffer_spring_state):
+                self._apply_buffer(buffer, maximum, sensor_range, spring)
+                self._settings_changed('buffer', buffer)
+        print('    %s (%s): RANGE=%g MAXRANGE=%g SPRING=%s' % (buffer.name, ', '.join(u.name for u in units),
+              buffer.buffer_range, buffer.buffer_maxrange, buffer.buffer_spring_state))
+
+    def _apply_buffer(self, buffer, maximum, sensor_range, spring):
+        """Change the buffer and rebuild its physical model, keeping the filament where it is."""
+        from extras.mmu.unit.mmu_buffer import SPRING_STATES
+        units = self.hh.mmu.mmu_machine.units
+        model = self.hh.filament()
+        old_buffers = model.buffers.copy()
+        old = old_buffers.get(buffer.name)
+        buffer.buffer_maxrange = maximum
+        buffer.buffer_range = sensor_range
+        buffer.buffer_spring_state = spring
+        buffer.buffer_spring_state_num = SPRING_STATES[spring]
+        model.buffers = {}
+        model.configure_buffers(units, model._selected_gate, model._drive_mode, model._gripped)
+        geometry = model.buffers[buffer.name]
+        for name, previous in old_buffers.items():
+            if name != buffer.name:
+                model.buffers[name] = previous
+        for gate in geometry['gates']:
+            total = geometry['rest']
+            if old and (model._gripped(gate) or old['contact'][gate]):
+                total += old['travel'][gate] + old['excess'][gate] - old['rest']
+                geometry['contact'][gate] = old['contact'][gate]
+            travel = max(0., min(maximum, total))
+            geometry['travel'][gate] = travel
+            geometry['excess'][gate] = total - travel
+            model.unabsorbed[gate] = total - travel
+        for unit in units:
+            if unit.buffer is buffer:
+                feedback = unit.sync_feedback
+                if feedback.ctrl is not None:
+                    feedback.ctrl.close_log()
+                feedback._init_controller()
+                if feedback.active:
+                    feedback._reset_controller(self.hh.reactor.monotonic())
+        model.sync()
+
+    # setting: (attribute, integer?, minimum, minimum excluded?)
+    _ENCODER_SETTINGS = {
+        'resolution': (False, 0, True),
+        'desired_headroom': (False, 0, True),
+        'detection_length': (False, 2, True),
+        'average_samples': (True, 1, False),
+        'calibration_length': (False, 50, False),
+        'no_movement_samples': (True, 1, False),
+        'flowrate_samples': (True, 5, False),
+    }
+
+    def _meta_encoder(self, args):
+        import math
+        encoder, units, values = self._object_arguments('encoder', args, tuple(self._ENCODER_SETTINGS))
+        for key, text in values.items():
+            integer, minimum, exclusive = self._ENCODER_SETTINGS[key]
+            value = float(text)
+            if not math.isfinite(value) or value < minimum or (exclusive and value == minimum) \
+                    or (integer and not value.is_integer()):
+                raise ValueError('invalid %s' % key.upper())
+            value = int(value) if integer else value
+            if key == 'resolution':
+                distance = encoder.get_distance()
+                encoder.set_resolution(value)
+                encoder.set_distance(distance)    # The measured position survives a resolution change
+            else:
+                setattr(encoder, key, value)
+        if values:
+            self._settings_changed('encoder', encoder)
+        print('    %s (%s)' % (encoder.name, ', '.join(u.name for u in units)))
+        for key in self._ENCODER_SETTINGS:
+            print('      %-20s %g' % (key.upper(), getattr(encoder, key)))
+
+    def _gate_argument(self, name, args, count=1):
+        if len(args) != count:
+            raise self._usage(name)
+        try:
+            gate = int(args[0])
+        except ValueError:
+            raise self._usage(name) from None
         if not 0 <= gate < self.hh.mmu.num_gates:
             raise ValueError('gate must be between 0 and %d' % (self.hh.mmu.num_gates - 1))
-        pos = float(args[1]) if len(args) > 1 else TIP_AT_GATE
+        return gate
+
+    def _meta_insert(self, args):
+        gate = self._gate_argument('insert', args)
         mark = len(self.sink)
+        self.fil.release(gate=gate, sync=False)
         self.fil.refill(gate, sync=False)
-        self.hh.place_filament(gate, position=pos, quiet=False)
+        self._replace_used_up_spool(gate)
+        self.hh.place_filament(gate, position=TIP_AT_GATE, quiet=False)
         self._settle_moonraker()
         self._drain(mark)
 
+    def _replace_used_up_spool(self, gate):
+        """A used up spool is replaced by one of some weight, unless Spoolman keeps its weight."""
+        mmu = self.hh.mmu
+        maps = mmu.gate_maps
+        initial = maps.gate_initial_weight[gate]
+        if maps.gate_remaining_weight[gate] != 0 or initial <= 0:
+            return
+        if mmu.p.spoolman_support != SPOOLMAN_OFF and maps.gate_spool_id[gate] > 0:
+            return
+        # Set as prime_gate_map() does: with Spoolman 'pull', MMU_GATE_MAP refuses a weight
+        rng = random.Random((self.args.seed or 0) + 5 + gate)
+        maps.gate_remaining_weight[gate] = rng.randint(min(100, initial), initial)
+        maps.persist_gate_map()
+
     def _meta_remove(self, args):
-        if len(args) != 1:
-            raise ValueError('usage: /remove GATE')
-        gate = int(args[0])
-        if not 0 <= gate < self.hh.mmu.num_gates:
-            raise ValueError('gate must be between 0 and %d' % (self.hh.mmu.num_gates - 1))
-        with self.hh.quiet_sensors():
-            # A later /place represents a newly inserted spool-backed strand, even if this
-            # gate had previously been /exhaust'ed into a finite runout tail.
-            self.fil.refill(gate, sync=False)
-            self.fil.remove(gate)
-        self.hh.reactor.advance(0.)
-
-    def _meta_preload(self, args):
-        gate = int(args[0])
+        gate = self._gate_argument('remove', args)
+        mark = len(self.sink)
+        self.fil.release(gate=gate, sync=False)
+        # A later insert is a new spool-backed strand, even after a /runout tail
         self.fil.refill(gate, sync=False)
-        self.hh.place_filament(gate, position=TIP_AT_GATE)
-        self.run_command('MMU_PRELOAD GATE=%d' % gate)
-
-    def _meta_exhaust(self, args):
-        self.fil.exhaust(int(args[0]))
+        self.fil.remove(gate)
         self.hh.reactor.advance(0.)
+        self._settle_moonraker()
+        self._drain(mark)
+
+    def _meta_runout(self, args):
+        self.fil.exhaust(self._gate_argument('runout', args))
+        self.hh.reactor.advance(0.)
+
+    def _meta_place(self, args):
+        gate = self._gate_argument('place', args, count=2)
+        self.fil.release(gate=gate, sync=False)
+        self.fil.refill(gate, sync=False)
+        if args[1].lower() == 'out':
+            with self.hh.quiet_sensors():
+                self.fil.remove(gate)
+            self.hh.reactor.advance(0.)
+            return
+        try:
+            pos = float(args[1])
+        except ValueError:
+            raise self._usage('place') from None
+        self.hh.place_filament(gate, position=pos)
 
     def _meta_filament(self, args):
         for gate in range(self.fil.num_gates):
             print('  ' + self.fil.describe(gate))
 
-    def _meta_heat(self, args):
-        self.hh.heat_extruder(float(args[0]) if args else self.args.temp)
-
-    def _meta_pace(self, args):
+    def _meta_print(self, args):
         """
-        Trade speed for observability. Without a factor, just report the current one.
+        Make the machine look like it is mid-print. Outside a print an MMU error just fails
+        the command; in one it pauses and, with a web UI attached, pops the pause dialog.
 
-        At 0 an MMU_LOAD finishes with the clock untouched: fast, but nothing time-driven ever
-        happens - the LED effect never reaches a second frame and every action transition lands
-        in the same instant. Above 0 each move spends that fraction of its real duration in
-        virtual time, so the operation plays out and `/header leds` shows it changing.
-
-        Costs real seconds too: the reactor has to run every timer in the window it skips.
+        `job`, `resume` and `cancel` play a whole G-code print job instead - see _job_play().
         """
-        if not args:
-            factor = self.hh.pacing
-        else:
-            factor = self.hh.set_pacing(args[0], wall=self._wall_pacing())
-        if not factor:
-            self.info('pace=0 - moves are instant, the clock does not move')
+        mode = args[0].lower() if args else None
+        if mode == 'job':
+            if len(args) > 2:
+                raise self._usage('print')
+            self._job_start(args[1] if len(args) > 1 else None)
             return
-        self.info('pace=%g - each move spends %g%% of its real duration '
-                  '(%.4gx real time)' % (factor, factor * 100., 1. / factor))
+        if mode == 'resume':
+            self._job_resume()
+            return
+        if mode == 'cancel':
+            self._job_cancel()
+            return
+        if mode not in ('start', 'end'):
+            raise self._usage('print')
+        stats = self.hh.printer.lookup_object('print_stats')
+        if mode == 'start':
+            stats.set_state('printing')
+            self.run_command('MMU_PRINT_START')
+        else:
+            self.job = None
+            self.run_command('MMU_PRINT_END')
+            stats.set_state('complete')
+
+    ######################
+    ##### Print jobs #####
+    ######################
+
+    # Additional lifecycle macros enabled while a job plays. Tool-selection and
+    # filament-processing macros are already enabled for interactive commands.
+    JOB_MACROS = ('MMU_START_SETUP', 'MMU_START_CHECK', 'MMU_START_LOAD_INITIAL_TOOL',
+                  'MMU_END')
+    # Played straight through the dispatcher with no per-line settle: a sliced file is almost
+    # entirely these, and settling every one would make a real print take minutes
+    JOB_MOTION = re.compile(r'^(G0|G1|G2|G3|G4|G90|G91|G92|M82|M83)$')
+    # Virtual time owed by moves is paid in slices this long, so timers fire across a print
+    JOB_TICK = 0.5
+
+    def _job_start(self, path):
+        if self.job is not None:
+            raise ValueError('a job is held at line %d - /print resume or /print cancel'
+                             % self.job.line_no)
+        builtin = path is None
+        path = print_job.BUILTIN_JOB if builtin else os.path.expanduser(path)
+        workdir = tempfile.mkdtemp(prefix='hh-job-')
+        try:
+            lines, note = print_job.prepare(path, self.hh.mmu, workdir, builtin=builtin)
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+        name = os.path.basename(path)
+        self.job = _Job(name=name, lines=lines)
+        self.info('Print job %s: %d lines, %s' % (name, len(lines), note))
+
+        stats = self.hh.printer.lookup_object('print_stats')
+        stats.filename = name
+        stats.total_duration = stats.print_duration = 0.
+        self.job.started = self.hh.reactor.monotonic()
+        self._job_set_state('printing')
+        self._job_play()
+
+    def _job_resume(self):
+        if self.job is None:
+            raise ValueError('no job is held - /print job [FILE] starts one')
+        if self.hh.mmu.is_paused():
+            raise ValueError('the machine is still paused - fix it, RESUME, then /print resume')
+        self.info('Resuming %s at line %d' % (self.job.name, self.job.next + 1))
+        self._job_set_state('printing')
+        self._job_play()
+
+    def _job_cancel(self):
+        if self.job is None:
+            raise ValueError('no job is held')
+        job, self.job = self.job, None
+        self.run_command('CANCEL_PRINT')
+        self._job_set_state('cancelled')
+        self.info('Print job %s cancelled at line %d' % (job.name, job.line_no))
+
+    def _job_set_state(self, state):
+        """Move print_stats and idle_timeout as virtual_sdcard would, so HH sees it happen."""
+        stats = self.hh.printer.lookup_object('print_stats')
+        idle = self.hh.printer.lookup_object('idle_timeout')
+        mark = len(self.sink)
+        stats.set_state(state)
+        if state in ('printing', 'complete', 'cancelled', 'error'):
+            idle.set_state('Printing' if state == 'printing' else 'Ready')
+        self.hh.reactor.advance(0.)
+        self._drain(mark)
+
+    def _job_play(self):
+        """
+        Feed the held job from where it stopped until it ends, the machine pauses, a command
+        fails (the print errors, as virtual_sdcard's would) or the job cancels itself.
+
+        What runs for real: configured tool macros, lifecycle macros in JOB_MACROS,
+        every Happy Hare command, extrusion (G0-G3 E through gcode_move into the
+        filament model) and the extruder heater (M104/M109). Time passes as the moves would
+        take it, plus G4 dwells. Anything else the harness does not know - bed heaters,
+        EXCLUDE_OBJECT_*, the user's own PRINT_START - is ignored and listed at the end.
+        """
+        job = self.job
+        stats = self.hh.printer.lookup_object('print_stats')
+        gcode_move = self.hh.printer.lookup_object('gcode_move')
+        toolhead = self.hh.printer.lookup_object('toolhead')
+        pause_resume = self.hh.printer.lookup_object('pause_resume')
+        effects = self.hh.printer.harness_macro_effects
+        names = self.JOB_MACROS
+        saved = {n: effects.get(n) for n in names}
+        for n in names:
+            effects[n] = self._run_macro_body
+        owed = 0.
+        outcome = 'complete'
+        try:
+            while job.next < len(job.lines):
+                line = job.lines[job.next].strip()
+                job.next += 1
+                word = line.split(None, 1)[0].upper() if line else ''
+                if not word or word.startswith(';'):
+                    continue
+                job.line_no = job.next
+                job.played += 1
+                failures, cancels = self.failures, pause_resume.cancel_calls
+                if self.JOB_MOTION.match(word):
+                    dwells = len(toolhead.dwells)
+                    before = gcode_move.last_position[:4]
+                    # A job's own moves are timed here, in batches, not one by one by the toolhead
+                    self.hh.printer.harness_pace_toolhead = False
+                    try:
+                        self.hh.gcode.run_script(line)
+                    except Exception as exc:        # noqa: BLE001
+                        print(error_line('%s' % exc, self.color))
+                        self.failures += 1
+                    finally:
+                        self.hh.printer.harness_pace_toolhead = True
+                    after = gcode_move.last_position[:4]
+                    de = after[3] - before[3]
+                    job.extruded += de
+                    xyz = sum((a - b) ** 2 for a, b in zip(after[:3], before[:3])) ** .5
+                    if gcode_move.speed > 0:
+                        owed += max(xyz, abs(de)) / gcode_move.speed
+                    owed += sum(toolhead.dwells[dwells:])
+                else:
+                    owed = self._job_pay(owed, 0.)
+                    unhandled_mark = len(self.hh.gcode.unhandled)
+                    self.run_command(line, warn_unknown=False)
+                    for raw in self.hh.gcode.unhandled[unhandled_mark:]:
+                        if raw.split(None, 1)[0].upper() != word:
+                            continue
+                        if re.match(r'^T\d+$', word):
+                            # Klipper would only say "Unknown command" and print on with
+                            # the wrong filament: a job wanting a tool the MMU lacks fails
+                            print(error_line('%s: no such tool, this MMU has %d gates'
+                                        % (word, self.hh.mmu.num_gates), self.color))
+                            self.failures += 1
+                        else:
+                            job.ignored[word] += 1
+                owed = self._job_pay(owed, self.JOB_TICK)
+                stats.total_duration = stats.print_duration = (
+                    self.hh.reactor.monotonic() - job.started)
+                if self.failures > failures:
+                    outcome = 'error'
+                    break
+                if pause_resume.cancel_calls > cancels:
+                    outcome = 'cancelled'
+                    break
+                if self.hh.mmu.is_paused():
+                    self._job_hold('the machine paused')
+                    return
+            self._job_pay(owed, 0.)
+        except KeyboardInterrupt:
+            self._job_hold('interrupted')
+            return
+        finally:
+            for n, effect in saved.items():
+                if effect is None:
+                    effects.pop(n, None)
+                else:
+                    effects[n] = effect
+        self.job = None
+        self._job_set_state(outcome)
+        if outcome != 'complete':
+            self.info('Print job %s %s at line %d: %s' % (
+                job.name, 'failed' if outcome == 'error' else 'cancelled', job.line_no,
+                job.lines[job.line_no - 1].strip()))
+            return
+        summary = ('Print job %s complete: %d lines, %.1fmm extruded, %d toolchanges, %s'
+                   % (job.name, job.played, job.extruded, self.hh.mmu.num_toolchanges,
+                      _duration(self.hh.reactor.monotonic() - job.started)))
+        if job.ignored:
+            summary += '\nIgnored (not simulated): %s' % ', '.join(
+                '%s x%d' % (w, n) for w, n in sorted(job.ignored.items()))
+        self.info(summary)
+
+    def _job_pay(self, owed, threshold):
+        """Spend the virtual time the moves played so far would have taken, once it adds up."""
+        if owed > 0. and owed >= threshold:
+            mark = len(self.sink)
+            self.advance(owed)
+            self._drain(mark)
+            return 0.
+        return owed
+
+    def _job_hold(self, why):
+        job = self.job
+        self.hh.printer.lookup_object('print_stats').set_state('paused')
+        self.hh.printer.lookup_object('idle_timeout').set_state('Ready')
+        self.info('Print job %s held at line %d (%s): %s\n'
+                  'Fix it, RESUME (or MMU_UNLOCK then RESUME), then /print resume - '
+                  'or /print cancel' % (job.name, job.line_no, why,
+                                        job.lines[job.line_no - 1].strip()))
+
+    def _meta_realtime(self, args):
+        """
+        How fast an operation is shown. Without a factor, just report the current one.
+
+        A move always takes its own simulated time, so timers, sensor delays and timestamps are
+        a real machine's at any setting. The factor is the share of that time waited for in
+        real time: 1 plays it as the machine would, 0.1 ten times faster, 0 returns at once.
+        """
+        factor = self._set_realtime(args[0]) if args else self.args.realtime
+        if self.args.no_sim_time:
+            self.info('realtime=%g - but --no-sim-time is set: moves take no simulated time' % factor)
+            return
+        if not factor:
+            self.info('realtime=0 - moves take their full simulated time and no real time (instant)')
+            return
+        self.info('realtime=%g - each move takes its full simulated time and %g%% of it for real (%s)'
+                  % (factor, factor * 100., self._realtime_speed()))
         if self.hh.pacing_wall:
             self.info('  operations will take that long for real - Ctrl-C to interrupt one')
         else:
-            self.info('  the virtual clock moves but nothing sleeps, so operations still '
-                      'complete instantly (--wall to sleep)')
+            self.info('  nobody is watching, so nothing sleeps and operations complete at once '
+                      '(--wall to sleep)')
+
+    def _realtime_speed(self):
+        """How many times real time moves are shown at: x1, x10, instant."""
+        factor = self.args.realtime
+        return 'x%g' % round(1. / factor, 1) if factor else 'instant'
 
     def _wall_pacing(self):
         """
@@ -1803,7 +2647,8 @@ class Console:
             # Only ever armed around a real prompt. script() has no arm/disarm discipline
             # of its own, so a '/live on' in a command file would leave a timer running and
             # the next tick would land inside a dispatch, where advance() asserts.
-            if not (self.live and sys.stdout.isatty() and sys.stdin.isatty()):
+            if not ((self.live or self.bridge is not None)
+                    and sys.stdout.isatty() and sys.stdin.isatty()):
                 return False
             self._last_tick = time.monotonic()
             signal.signal(signal.SIGALRM, self._tick)
@@ -1826,23 +2671,32 @@ class Console:
         # tick would then call advance() from inside a dispatch, where the reactor asserts
         # "advance() called from inside a callback". Checked HERE, in the handler, so a late
         # delivery is a no-op rather than a race.
-        if self._ticking or not self.live or self.hh is None or not self._at_prompt:
+        if self._ticking or self.hh is None or not self._at_prompt:
+            return
+        if not self.live and self.bridge is None:
             return
         if getattr(self.hh.reactor, '_g_dispatch', None) is not None:
             return                                  # belt and braces: mid-dispatch anyway
         self._ticking = True
         try:
+            idle_until = time.monotonic()
+            self._service_bridge()
+            if not self.live:
+                return                              # a frozen clock only serves the web UI
             now = time.monotonic()
             # 'is None', not 'or': _last_tick is a float and 0.0 is a legitimate reading,
             # which 'or' would silently treat as never-ticked and skip the advance.
             last = now if self._last_tick is None else self._last_tick
-            dt = min(now - last, LIVE_MAX_CATCHUP)
+            # A command run for the web UI has already spent its own time on the clock
+            dt = min(idle_until - last, LIVE_MAX_CATCHUP)
             self._last_tick = now
             if dt <= 0:
                 return
             mark = len(self.sink)
             try:
                 self.advance(dt)
+                self._finish_event_moves()
+                self._idle_clock()
             except Exception as exc:                # noqa: BLE001
                 # Stop rather than reprint the same failure on every tick.
                 self.live = False
@@ -1851,30 +2705,42 @@ class Console:
                 return
             if len(self.sink) > mark:
                 self._reprint(lambda: self._drain(mark))
-            if self.pinned is not None:
-                self.pinned.repaint()               # the clock and t=+Ns moved
+            if self.pinned is not None and self.pinned.repaint():   # the clock and t=+Ns moved
+                self._reprint(lambda: None)         # the header changed height and took the cursor with it
         finally:
             self._ticking = False
+
+    def _line_buffer(self):
+        """
+        What the user has actually typed at this prompt, or ''.
+
+        get_line_buffer() is not reliably empty at the start of a line: macOS's libedit
+        build can still hand back the PREVIOUS command until the first keystroke syncs
+        it, which is how a timeout firing at an untouched prompt redraws '> MMU_GATE_MAP'
+        instead of '> '. So compare against what it read when this prompt opened and
+        treat "unchanged" as nothing typed.
+        """
+        if not HAVE_READLINE:
+            return ''
+        try:
+            pending = readline.get_line_buffer()
+        except Exception:                           # noqa: BLE001
+            return ''
+        return '' if pending == self._prompt_buffer else pending
 
     def _reprint(self, emit_output):
         """
         Print from under the prompt: wipe the prompt line, emit, put the prompt back.
 
         readline believes it still owns that line, so it has to be erased first and rebuilt
-        afterwards from get_line_buffer() - otherwise the output lands on top of what the
-        user is typing and the typing is lost.
+        afterwards - otherwise the output lands on top of what the user is typing and the
+        typing is lost.
         """
         out = raw_stdout()
         out.write('\r\033[2K')
         out.flush()
         emit_output()
-        pending = ''
-        if HAVE_READLINE:
-            try:
-                pending = readline.get_line_buffer()
-            except Exception:                       # noqa: BLE001
-                pending = ''
-        out.write(self.prompt() + pending)
+        out.write(self.prompt() + self._line_buffer())
         out.flush()
 
     def _meta_live(self, args):
@@ -1912,15 +2778,230 @@ class Console:
         self.info('timestamps %s (clock reads %s)'
                   % ('on' if self.timestamps else 'off', self.sim_time()))
 
-    def _meta_trace(self, args):
-        self.hh.mmu.p.log_level = int(args[0]) if args else 1
-        print('  log_level = %s' % self.hh.mmu.p.log_level)
+    # Long enough to outlast NFC_TAG_HOLD_TIME (5s), the cooldown after the reader
+    # acts on a tag - so a second tag presented straight after a first is still seen
+    TAG_POLL_WAIT, TAG_POLL_SLICE = 7.0, 0.25
 
     def _meta_tag(self, args):
+        """
+        Put an NFC tag where a reader can find it, addressed the way MMU_NFC is.
+
+        A GATE attaches the tag to that gate's filament, for the per-gate reader that
+        filament passes - nothing reads it until something scans, the same split as
+        /place and MMU_PRELOAD. A UNIT presents the tag to that unit's shared reader by
+        hand, which is the only way to reach one: bound to no gate, it never consults
+        the filament model (nfc_fixtures.py:424).
+
+        No fallback between them. A gate with no reader of its own says so and names
+        the unit to address instead, rather than quietly acting on a reader that
+        serves every other gate on that unit too.
+        """
+        if not args:
+            self._tag_report()
+            return
         uid = args[0]
-        gate = int(args[1]) if len(args) > 1 else self.hh.mmu.gate_selected
+        where = args[1] if len(args) > 1 else None
+        if where is not None and not where.lstrip('-').isdigit():
+            self._present_tag(self._shared_reader(where), uid)
+            return
+        gate = int(where) if where is not None else self.hh.mmu.gate_selected
+        manager = getattr(self.hh.mmu.mmu_unit(gate), 'nfc_manager', None)
+        if manager is None or not manager.has_gate_nfc_reader(gate):
+            unit = self.hh.mmu.mmu_unit(gate)
+            hint = ('/tag %s %s' % (uid, unit.name) if unit.nfc_reader
+                    else 'and nor has unit %s' % unit.name)
+            raise ValueError('gate %d has no NFC reader of its own - %s' % (gate, hint))
+        if uid.lower() in ('off', 'none'):
+            raise ValueError('a gate\'s tag goes away with its filament: /remove %d' % gate)
         self.fil.attach_tag(gate, uid)
         self.hh.reactor.advance(0.)
+
+    def _shared_reader(self, name):
+        """
+        A unit name -> that unit's shared reader. Its reader name is accepted too,
+        being what the config calls it and what /tag prints.
+        """
+        for unit in self.hh.mmu.mmu_machine.units:
+            if name == unit.name:
+                if not unit.nfc_reader:
+                    raise ValueError('unit %s has no shared NFC reader' % name)
+                return unit.nfc_reader
+        if name in self.hh.nfc_chips:
+            return name
+        shared = ['%s (%s)' % (u.name, u.nfc_reader)
+                  for u in self.hh.mmu.mmu_machine.units if u.nfc_reader]
+        raise ValueError('no unit or reader %r; shared readers: %s'
+                         % (name, ', '.join(shared) or 'none'))
+
+    def _tag_report(self):
+        """Every reader, and the tag UIDs the simulated Spoolman actually knows."""
+        if not self.hh.nfc_chips:
+            print('  no virtual NFC readers (needs --virtual-nfc)')
+        shared = {u.nfc_reader: u.name for u in self.hh.mmu.mmu_machine.units if u.nfc_reader}
+        for name, chip in sorted(self.hh.nfc_chips.items()):
+            if name in shared:
+                serves = 'shared on %s - present by hand' % shared[name]
+            else:
+                serves = 'gates %s' % (','.join(str(g) for g in chip._gates) or 'none')
+            held = getattr(chip.presented, 'uid', None)
+            print('  %-14s %-34s holding %s' % (name, serves, held or 'nothing'))
+        known = self._spoolman_uids()
+        if known:
+            print('  Spoolman knows: %s' % ', '.join('%s (%s)' % kv for kv in known))
+
+    def _spoolman_uids(self):
+        """[(uid, filament name)] from the fake Spoolman, for tags that will resolve."""
+        if self.hh.moonraker is None:
+            return []
+        found = []
+        for spool in self.hh.moonraker.db.spools.values():
+            uid = (spool.get('extra', {}).get('rfid_tag') or '').strip('"')
+            if uid:
+                found.append((uid, spool.get('filament', {}).get('name', '?')))
+        return found
+
+    def _present_tag(self, reader, uid):
+        """
+        Hold a tag on one reader, and let its poll find it.
+
+        The wait is the point. Only the reader's own automatic poll stages a tag -
+        MMU_NFC READ=1 reports a UID and stages nothing - so without it a frozen-clock
+        session (any --script, and --live off) would present a tag that is never read,
+        which looks exactly like a broken command.
+        """
+        if not self.hh.nfc_chips:
+            raise ValueError('no virtual NFC readers in this session (needs --virtual-nfc)')
+        chip = self.hh.chip(reader)
+        mark = len(self.sink)
+        if uid.lower() in ('off', 'none'):
+            chip.clear()
+            self.info('tag taken off %s' % reader)
+            return
+        before = chip.reads
+        chip.present(uid)
+        waited = 0.
+        while chip.reads == before and waited < self.TAG_POLL_WAIT:
+            self.hh.reactor.advance(self.TAG_POLL_SLICE)
+            waited += self.TAG_POLL_SLICE
+        self._settle_moonraker()
+        self._drain(mark)
+        if chip.reads == before:
+            self.info('tag %s presented, but %s did not read it within %gs - it is '
+                      'disabled, or standing down for a move' % (uid, reader, waited))
+
+    # A mid-range opaque reading. TD is a transmission distance in mm, so LOW is
+    # opaque and HIGH is clear (black ~0.1, white ~4.6, transparent natural ~100)
+    TD1_DEFAULT_TD, TD1_DEFAULT_COLOR = 2.5, '7f7f7f'
+
+    def _td1_transport(self):
+        """The virtual [td1] component behind the fake Moonraker - see FakeTd1Transport."""
+        if getattr(self.hh.mmu, 'td1', None) is None:
+            raise ValueError('this profile configures no TD-1 scanner')
+        if self.hh.moonraker is None:
+            raise ValueError('no Moonraker attached - the scanners live on its side')
+        return self.hh.moonraker.td1
+
+    def _td1_serial(self, where=None):
+        """
+        Resolve a gate number, a USB serial, or nothing at all to one scanner.
+
+        A gate resolves the way MMU_TD1 does - its own in-path scanner first, then the
+        off-path one. An unrecognized word is taken as a serial and NOT rejected: a
+        scanner Moonraker reports that no gate references is how you find a serial to
+        configure, so it has to be possible to plug one in.
+        """
+        bridge = self.hh.mmu.td1
+        if where is not None and not where.lstrip('-').isdigit():
+            return where
+        gate = int(where) if where is not None else self.hh.mmu.gate_selected
+        manager = bridge.manager_for(gate)
+        device = manager.addressed_device(gate) if manager is not None else None
+        if device is not None:
+            return device.serial
+        # Nothing serves that gate - the bypass, or a unit with no scanner. One
+        # scanner on the machine is unambiguous anyway
+        serials = sorted(bridge.devices)
+        if len(serials) == 1:
+            return serials[0]
+        raise ValueError('no TD-1 scanner serves gate %s; name one of: %s'
+                         % (gate, ', '.join(serials) or 'none configured'))
+
+    # What a scanner can be doing beyond holding a measurement, one FakeTd1Transport
+    # state each
+    TD1_STATES = {'off': 'remove', 'unplug': 'unplug', 'plug': 'attach', 'fail': 'fail'}
+    TD1_USAGE = ('usage: /td1 [TD [RRGGBB]] [GATE|SERIAL], or /td1 %s [GATE|SERIAL]'
+                 % '|'.join(TD1_STATES))
+
+    def _meta_td1(self, args):
+        """
+        Put filament in front of a virtual TD-1 scanner, or take it away.
+
+        Deliberately models the LENS, not an event: a TD-1 re-measures whatever is
+        sitting in front of it on every poll, and the dedupe rules that stop that
+        flooding the gate map are real code worth exercising. So presenting the same
+        filament twice is SUPPOSED to do nothing the second time - which is the only
+        kind of case the outcome line below reports, Happy Hare announcing the rest.
+        """
+        transport = self._td1_transport()
+        if not args:
+            self._td1_report(transport)
+            return
+        state = self.TD1_STATES.get(args[0].lower())
+        if state is not None:
+            serial = self._td1_serial(args[1] if len(args) > 1 else None)
+            if state == 'fail':
+                transport.fail(serial, 'simulated optical fault')
+            else:
+                getattr(transport, state)(serial)
+        else:
+            try:
+                td = float(args[0])
+            except ValueError:
+                raise ValueError(self.TD1_USAGE) from None
+            color = self.TD1_DEFAULT_COLOR
+            rest = list(args[1:])
+            if rest and re.fullmatch(r'[0-9a-fA-F]{6}', rest[0]):
+                color = rest.pop(0).lower()
+            serial = self._td1_serial(rest[0] if rest else None)
+            transport.present(serial, td, color)
+        # Don't make the user wait out the poll interval (up to 10s of virtual time) to
+        # see what they just did. refresh() is the same round trip the poll makes
+        mark = len(self.sink)
+        outcome = None
+        try:
+            self.hh.mmu.td1.refresh(serial)
+            # Read before settling: that runs the reactor, and the background poll
+            # resets last_outcome on its way past
+            outcome = getattr(self.hh.mmu.td1.devices.get(serial), 'last_outcome', None)
+        except Exception as exc:                # noqa: BLE001 - MmuTd1Error and friends
+            print(error_line('TD-1 %s: %s' % (serial, exc), self.color))
+        self._settle_moonraker()
+        self._drain(mark)
+        # Only when Happy Hare stayed silent. It announces a measurement it accepts, so
+        # echoing the outcome there says the same thing twice; what needs saying is why
+        # nothing happened - deduped, disconnected, a bad reading
+        if outcome is not None and len(self.sink) == mark:
+            self.info('TD-1 %s: %s' % (serial, outcome))
+
+    def _td1_report(self, transport):
+        """What each scanner is holding, virtual side and Happy Hare's side together."""
+        serials = sorted(set(transport.readings) | set(self.hh.mmu.td1.devices))
+        if not serials:
+            print('  no TD-1 scanners')
+            return
+        for serial in serials:
+            reading = transport.record(serial)
+            if serial not in transport.readings:
+                seen = 'unplugged'
+            elif serial in transport.errors:
+                seen = 'error: %s' % transport.errors[serial]
+            elif reading is None:
+                seen = 'nothing presented'
+            else:
+                seen = 'TD %.2f, color %s' % (reading['td'], reading['color'])
+            device = self.hh.mmu.td1.devices.get(serial)
+            print('  %-16s %-30s %s' % (serial, seen,
+                                        getattr(device, 'last_outcome', None) or '-'))
 
     def _meta_header(self, args):
         if not args:
@@ -1967,8 +3048,12 @@ class Console:
         would interleave with Happy Hare's own output.
         """
         pinned = self.pinned
-        self.hh.printer.harness_pace_observer = (
-            pinned.repaint if (pinned is not None and pinned.active) else None)
+        def observe():
+            if self.bridge is not None:
+                self.bridge.service_during_move()
+            if pinned is not None and pinned.active:
+                pinned.repaint()
+        self.hh.printer.harness_pace_observer = observe
 
     def _meta_log(self, args):
         """Where mmu.log is, and its tail. It is live - `tail -f` it in another window."""
@@ -2004,13 +3089,9 @@ class Console:
 
     def completer(self, text, state):
         if not hasattr(self, '_words'):
-            # Every /name in the entry, not just the first token: an entry that lists an
-            # alias ('/s [N], /scroll [N]') has two, and taking token[0] silently dropped
-            # the long form out of completion.
             self._words = sorted(list(self.hh.gcode.gcode_help)
                                  + list(self.hh.gcode.base_commands)
-                                 + [w for n, _ in self.META_HELP
-                                    for w in re.findall(r'/[a-z]+', n)])
+                                 + sorted({e[0].split()[0] for e in self._help_entries()}))
         matches = [w for w in self._words if w.upper().startswith(text.upper())]
         return matches[state] if state < len(matches) else None
 
@@ -2036,8 +3117,12 @@ class Console:
                       % (mmu.num_gates, self.args.temp))
         if not self.args.no_log:
             self.info('Log: %s' % self.hh.mmu_log)
+        for line in self.web_api_lines():
+            self.info(line)
         self.info('/help for meta-commands, MMU_HELP for Happy Hare commands, '
                   'Ctrl-D to quit.')
+        if self.args.seed and not self.args.no_prime:
+            self.info('Spools were primed with --seed %d; pass it again to repeat them.' % self.args.seed)
         if self.scrollback is not None and sys.stdout.isatty():
             self.info('%s scrolls back through the log.'
                       % ('Shift-Up, PgUp or /s' if self.scroll_keys else '/s (or /scroll)'))
@@ -2049,7 +3134,7 @@ class Console:
         # Now there is a human watching, which is the condition wall-clock pacing waits on -
         # re-applied because boot() computed it before this was true. See _wall_pacing.
         self.interactive = True
-        self.hh.set_pacing(self.hh.pacing, wall=self._wall_pacing())
+        self._apply_realtime()
         # The tee first, so the banner is in the scrollback too. isatty() and not the pinning
         # test: --inline-header keeps its history in the terminal's own buffer, but /scroll
         # still ought to work there.
@@ -2088,6 +3173,14 @@ class Console:
                 # can never land inside a dispatch, inside the pager, or in the middle of
                 # the tee reassembling a line.
                 self._at_prompt = True
+                # Whatever get_line_buffer() says BEFORE a key is pressed is stale, not
+                # typed - see _line_buffer()
+                self._prompt_buffer = ''
+                if HAVE_READLINE:
+                    try:
+                        self._prompt_buffer = readline.get_line_buffer()
+                    except Exception:               # noqa: BLE001
+                        pass
                 self._arm_tick(True)
                 try:
                     typed = input(prompt)
@@ -2147,6 +3240,25 @@ class Console:
                 break
 
 
+class _Job:
+    """A /print job: its prepared lines and how far it has got."""
+
+    def __init__(self, name, lines):
+        self.name = name
+        self.lines = lines
+        self.next = 0                               # index of the next line to play
+        self.line_no = 0                            # 1-based number of the last line played
+        self.played = 0
+        self.extruded = 0.
+        self.started = 0.
+        self.ignored = collections.Counter()
+
+
+def _duration(seconds):
+    minutes, seconds = divmod(int(round(seconds)), 60)
+    return '%dm%02ds' % (minutes, seconds) if minutes else '%ds' % seconds
+
+
 class PinnedHeader:
     """
     A header pinned to the top of the terminal while output scrolls underneath, using a
@@ -2166,6 +3278,8 @@ class PinnedHeader:
         self.height = 0                             # rows actually reserved
         self.wanted = 0                             # rows the header asked for
         self.active = False
+        self.painting = False                       # a resize is being painted
+        self.resized = False                        # the terminal changed size since the last paint
 
     # -- terminal plumbing ----------------------------------------------------
     @staticmethod
@@ -2173,7 +3287,7 @@ class PinnedHeader:
         import shutil
         return max(8, shutil.get_terminal_size((100, 24)).lines)
 
-    def _set_region(self, height):
+    def _set_region(self, height, home=True):
         # raw_stdout() throughout, not sys.stdout: cursor control is not log content and must
         # not reach the scrollback buffer. With no tee installed the two are the same thing.
         out = raw_stdout()
@@ -2183,8 +3297,10 @@ class PinnedHeader:
         out.write('\0337')                          # save cursor
         out.write('\033[%d;%dr' % (height + 1, rows))
         out.write('\0338')
-        # If the cursor is still up in the reserved band, get it into the scroll region.
-        out.write('\033[%d;1H' % (height + 1))
+        # On a cleared screen the log starts at the top of the scroll region. Once there is a log
+        # the cursor belongs at its foot, where the prompt is: from the top, output would be
+        # written over the rows already on screen instead of scrolling them.
+        out.write('\033[%d;1H' % (height + 1 if home else rows))
         out.flush()
         self.height = height
 
@@ -2205,8 +3321,25 @@ class PinnedHeader:
         return self
 
     def _on_resize(self, *_args):
-        if self.active:
-            self.repaint(force=True)
+        # SIGWINCH arrives in bursts while a window is dragged, and a handler can interrupt
+        # the previous one (or any print) in the middle of a write to stdout, which Python
+        # refuses to re-enter. So only note the resize here if a paint is already under way,
+        # and leave one that could not be painted for the next repaint.
+        if not self.active:
+            return
+        self.resized = True
+        if self.painting:
+            return
+        self.painting = True
+        try:
+            while self.resized:
+                try:
+                    self.repaint()
+                except RuntimeError:
+                    self.resized = True
+                    break
+        finally:
+            self.painting = False
 
     def restore(self):
         if not self.active:
@@ -2219,6 +3352,11 @@ class PinnedHeader:
 
     # -- painting -------------------------------------------------------------
     def repaint(self, force=False):
+        if self.resized:
+            self.resized = False
+            if self.console.resize_redraw():
+                return
+            force = True
         block = self.console.header_block()
         if not block:
             return
@@ -2226,8 +3364,9 @@ class PinnedHeader:
         # band is capped, so height stays below len(block) permanently and comparing against
         # it would re-run _set_region on every repaint - which moves the cursor, twice a
         # second under a live clock, right out from under the prompt.
-        if force or len(block) != self.wanted:
-            self._set_region(len(block))
+        moved = force or len(block) != self.wanted
+        if moved:
+            self._set_region(len(block), home=force)
         if len(block) > self.height:
             # The band is capped at rows-4 so there is always room to type. Painting the
             # whole block regardless would write through the bottom of the band and into the
@@ -2244,6 +3383,7 @@ class PinnedHeader:
             out.write(text + RESET)
         out.write('\0338')                          # restore cursor
         out.flush()
+        return moved
 
 
 class LogPager:
@@ -2547,7 +3687,10 @@ def select_startup_profile(args):
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
         prog='make console',
-        description='Interactive MMU console on the Happy Hare test harness.')
+        description='Interactive MMU console on the Happy Hare test harness.',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='Flags go through ARGS. To serve the web API on another port, reachable from\n'
+               'other computers:\n  %s' % SERVE_EXAMPLE)
     p.add_argument('--profile', default=None,
                    help='harness profile name. When omitted at a terminal, choose from a '
                         'startup list; otherwise ercf_vvd is used. ercf_vvd is a real 2-unit machine '
@@ -2563,25 +3706,40 @@ def parse_args(argv=None):
     p.add_argument('--no-prime', action='store_true',
                    help='leave the gate map blank instead of giving every gate a vendor, '
                         'material, colour and temperature')
-    p.add_argument('--seed', type=int, default=0,
-                   help='seed for the primed gate map, so a session is reproducible '
-                        '(default %(default)s)')
+    p.add_argument('--seed', type=int, default=None,
+                   help='seed for the primed gate map, to repeat a session. An interactive '
+                        'session picks a new one each start and prints it; a --script run uses 0')
     p.add_argument('--no-moonraker', action='store_true',
                    help='do not attach the fake Moonraker/Spoolman, so calls out to it go '
                         'unanswered - which is what a printer with Moonraker down looks like')
+    p.add_argument('--serve', nargs='?', const=API_PORT, default=None, type=int, metavar='PORT',
+                   help='serve the Moonraker-compatible web API on this port (default %d, or the '
+                        'next free port when that is in use; a port named here is never changed). '
+                        'It is already on by default at a terminal, so this is for choosing the '
+                        'port or turning it on when not at one' % API_PORT)
+    p.add_argument('--serve-host', default='127.0.0.1', metavar='ADDRESS',
+                   help='web API listening address (default %(default)s); use a LAN IPv4 address '
+                        'or 0.0.0.0 for remote access. The simulator API has no authentication')
+    p.add_argument('--no-serve', '--no_serve', dest='no_serve', action='store_true',
+                   help='do not serve the web API that lets Mainsail or Fluidd connect to the '
+                        'simulator')
     p.add_argument('--wall', dest='wall', action='store_true', default=None,
-                   help='with --pace, sleep in real time so an operation can be watched '
+                   help='with --realtime, sleep in real time so an operation can be watched '
                         '(the default at an interactive prompt, off for a script or pipe)')
     p.add_argument('--no-wall', dest='wall', action='store_false',
-                   help='with --pace, move the virtual clock but never sleep')
-    p.add_argument('--pace', type=float, default=0.5, metavar='FACTOR',
-                   help='how much of each move\'s real duration to spend in virtual time: '
-                        '0 is instant, 0.5 (default) is twice as fast as real, 1 is real '
-                        'time. Also settable live with /pace')
-    p.add_argument('--trace', type=int, default=0, metavar='0-4',
-                   help="Happy Hare log_level; 4 is full narration")
+                   help='never sleep in real time, whatever --realtime says')
+    p.add_argument('--no-sim-time', action='store_true',
+                   help='moves take no simulated time: the virtual clock only moves when it is '
+                        'advanced. For tests and scripts that do not care how long things take')
+    p.add_argument('--realtime', '--pace', dest='realtime', type=float, default=1., metavar='FACTOR',
+                   help='how much of each move\'s duration to wait for in real time: 0 is '
+                        'instant, 0.1 ten times faster than real, 1 (default) real time. The '
+                        'simulated time a move takes is always its own (--pace is the same '
+                        'flag). Also settable live with /realtime')
+    p.add_argument('--trace', type=int, choices=range(4), default=0, metavar='0-3',
+                   help="Happy Hare log_level; 3 is full narration")
     p.add_argument('--virtual-nfc', dest='virtual_nfc', action='store_true', default=True,
-                   help='virtualise NFC readers so /tag works (default: on)')
+                   help='virtualize NFC readers so /tag works (default: on)')
     p.add_argument('--no-virtual-nfc', dest='virtual_nfc', action='store_false',
                    help='use the real reader driver instead, against a fake bus scripted '
                         'with a finite number of init cycles (test/hh/nfc_fixtures.py) - '
@@ -2643,8 +3801,16 @@ def parse_args(argv=None):
     return args
 
 
+def startup_seed(args):
+    """A new gate map each interactive start; an explicit seed or a --script run stays repeatable."""
+    if args.seed is None and not args.script:
+        return random.SystemRandom().randrange(1, 10000)
+    return args.seed
+
+
 def main(argv=None):
     args = select_startup_profile(parse_args(argv))
+    args.seed = startup_seed(args)
     console = Console(args)
     if not args.script:
         # boot() builds a whole fake printer and preloads every gate, which is fifteen to
